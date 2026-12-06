@@ -1,7 +1,7 @@
 """Provider-neutral speech synthesis models."""
 
-from dataclasses import dataclass
-from typing import Literal, Optional
+from dataclasses import dataclass, field
+from typing import Any, Literal, Optional
 
 SpeechProvider = Literal["siliconflow", "gemini", "edge"]
 AudioFormat = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"]
@@ -44,3 +44,4 @@ class SynthesisResult:
     voice: str
     format: AudioFormat
     provider_metadata: dict
+    word_boundaries: list[dict[str, Any]] = field(default_factory=list)

@@ -191,6 +191,12 @@ def run(args: Namespace, config: dict) -> int:
         if ret != 0:
             return ret
         dubbed_video_path = dub_video_path
+        # Sync subtitle timestamps to actual dubbed speech schedule for downstream video synthesis
+        dub_report_path = Path(dub_audio_path).with_suffix(".dubbing.json")
+        if dub_report_path.exists():
+            subtitle_path = _sync_subtitle_to_dubbing_plan(
+                subtitle_path, dub_report_path, out_dir / f"{path.stem}_dub_synced.srt", config, args
+            )
         current_step += 1
 
     # Step 4: Synthesize
@@ -239,3 +245,44 @@ def _resolve_final_output_path(
     if do_dub:
         return str(out_dir / f"{input_path.stem}_dubbed_captioned{suffix}")
     return str(out_dir / f"{input_path.stem}_captioned{suffix}")
+
+
+def _sync_subtitle_to_dubbing_plan(
+    subtitle_path: str,
+    dub_report_path: Path,
+    synced_out_path: Path,
+    config: dict,
+    args: Namespace,
+) -> str:
+    """Update subtitle timestamps to match actual dubbed speech placement."""
+    import json
+
+    from videocaptioner.core.asr.asr_data import ASRData
+    from videocaptioner.core.entities import SubtitleLayoutEnum
+
+    try:
+        report = json.loads(dub_report_path.read_text(encoding="utf-8"))
+        rep_segs = report.get("segments", [])
+        if not rep_segs:
+            return subtitle_path
+
+        asr_data = ASRData.from_subtitle_file(subtitle_path)
+        if len(asr_data.segments) == len(rep_segs):
+            for seg, rep in zip(asr_data.segments, rep_segs):
+                s_ms = int(rep.get("dubbed_start_ms", seg.start_time))
+                e_ms = int(rep.get("dubbed_end_ms", seg.end_time))
+                if e_ms > s_ms:
+                    seg.start_time = s_ms
+                    seg.end_time = e_ms
+            has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+            # ASRData.from_srt already stored line 1 in seg.text and line 2 in seg.translated_text
+            layout = SubtitleLayoutEnum.ORIGINAL_ON_TOP if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+            asr_data.save(str(synced_out_path), layout=layout)
+            return str(synced_out_path)
+
+        direct_srt = dub_report_path.with_suffix("").with_suffix(".srt")
+        if direct_srt.exists():
+            return str(direct_srt)
+    except Exception:
+        pass
+    return subtitle_path

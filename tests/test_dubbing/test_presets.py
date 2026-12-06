@@ -14,6 +14,17 @@ def test_available_presets_include_main_providers():
     assert "siliconflow-cn-female" in presets
     assert "gemini-en-friendly" in presets
     assert "edge-cn-female" in presets
+    assert "edge-cn-male" in presets
+    assert "edge-bilingual-male" in presets
+
+
+def test_edge_bilingual_male_preset_and_alias():
+    preset = get_dubbing_preset("edge-bilingual-male")
+    assert preset.provider == "edge"
+    assert preset.voice == "en-US-BrianMultilingualNeural"
+    assert preset.default_speed == 1.15
+    assert normalize_dubbing_voice("edge", "edge-tts", "brian") == "en-US-BrianMultilingualNeural"
+    assert validate_dubbing_voice("edge", "brian") is None
 
 
 def test_get_dubbing_preset():

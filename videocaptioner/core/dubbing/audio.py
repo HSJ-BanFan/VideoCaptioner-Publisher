@@ -1,15 +1,73 @@
-"""Audio helpers for dubbing timeline assembly."""
+"""Audio helpers for dubbing timeline assembly and conservative silence trimming."""
 
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
-from pydub import AudioSegment
+from pydub import AudioSegment, silence
 
 
 def get_audio_duration_ms(path: str) -> int:
     audio = AudioSegment.from_file(path)
     return len(audio)
+
+
+def trim_speech_padding(
+    input_path: str,
+    output_path: str,
+    *,
+    silence_thresh_db: float = -48.0,
+    min_silence_ms: int = 15,
+    head_guard_ms: int = 35,
+    tail_guard_ms: int = 80,
+) -> dict[str, Any]:
+    """Conservatively remove leading/trailing TTS padding while protecting weak consonants/tails.
+
+    If the entire file is below ``silence_thresh_db`` (e.g. silent test fixtures),
+    returns the audio unchanged so synthetic tests are not collapsed to zero length.
+    """
+    audio = AudioSegment.from_file(input_path)
+    total_ms = len(audio)
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+    ns = silence.detect_nonsilent(
+        audio,
+        min_silence_len=min_silence_ms,
+        silence_thresh=int(round(silence_thresh_db)),
+        seek_step=2,
+    )
+    if not ns:
+        audio.export(output_path, format="wav")
+        return {
+            "raw_ms": total_ms,
+            "speech_onset_ms": 0,
+            "speech_offset_ms": total_ms,
+            "trim_start_ms": 0,
+            "trim_end_ms": total_ms,
+            "trimmed_ms": total_ms,
+        }
+
+    onset = ns[0][0]
+    offset = ns[-1][1]
+    trim_start = max(0, onset - head_guard_ms)
+    trim_end = min(total_ms, offset + tail_guard_ms)
+    clipped = audio[trim_start:trim_end]
+
+    if trim_start >= 15 and len(clipped) > 30:
+        clipped = clipped.fade_in(10)
+    if (total_ms - trim_end) >= 25 and len(clipped) > 40:
+        clipped = clipped.fade_out(20)
+
+    clipped.export(output_path, format="wav")
+    return {
+        "raw_ms": total_ms,
+        "speech_onset_ms": onset,
+        "speech_offset_ms": offset,
+        "trim_start_ms": trim_start,
+        "trim_end_ms": trim_end,
+        "trimmed_ms": len(clipped),
+    }
 
 
 def change_tempo(input_path: str, output_path: str, factor: float) -> None:
@@ -20,6 +78,7 @@ def change_tempo(input_path: str, output_path: str, factor: float) -> None:
     cmd = [
         "ffmpeg",
         "-y",
+        "-nostdin",
         "-v",
         "error",
         "-i",
@@ -71,6 +130,7 @@ def mux_dubbed_audio(
         cmd = [
             "ffmpeg",
             "-y",
+            "-nostdin",
             "-v",
             "error",
             "-i",
@@ -97,6 +157,7 @@ def mux_dubbed_audio(
         cmd = [
             "ffmpeg",
             "-y",
+            "-nostdin",
             "-v",
             "error",
             "-i",

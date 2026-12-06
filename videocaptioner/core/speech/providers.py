@@ -57,7 +57,7 @@ class EdgeTTSSpeechSynthesizer:
         voice = request.voice or self.config.default_voice or self.DEFAULT_VOICE
         path = Path(request.output_path).with_suffix(".mp3")
         path.parent.mkdir(parents=True, exist_ok=True)
-        asyncio.run(self._save(request.text, voice, path))
+        asyncio_words = asyncio.run(self._save(request.text, voice, path))
         if not path.exists() or path.stat().st_size <= 0:
             raise ValueError("Edge TTS returned an empty audio file")
         return SynthesisResult(
@@ -68,20 +68,43 @@ class EdgeTTSSpeechSynthesizer:
                 "rate": self._edge_rate(),
                 "volume": self._edge_volume(),
                 "pitch": "+0Hz",
+                "boundary_count": len(asyncio_words),
             },
+            word_boundaries=asyncio_words,
         )
 
-    async def _save(self, text: str, voice: str, path: Path) -> None:
+    async def _save(self, text: str, voice: str, path: Path) -> list[dict[str, Any]]:
         communicate = edge_tts.Communicate(
             text=text.strip(),
             voice=voice,
             rate=self._edge_rate(),
             volume=self._edge_volume(),
             pitch="+0Hz",
+            boundary="WordBoundary",
             connect_timeout=min(self.config.timeout, 30),
             receive_timeout=self.config.timeout,
         )
+        stream_fn = getattr(communicate, "stream", None)
+        if callable(stream_fn):
+            audio_bytes = bytearray()
+            words: list[dict[str, Any]] = []
+            async for chunk in stream_fn():
+                chunk_type = chunk.get("type")
+                if chunk_type == "audio":
+                    audio_bytes.extend(chunk.get("data", b""))
+                elif chunk_type == "WordBoundary":
+                    words.append(
+                        {
+                            "text": str(chunk.get("text", "")),
+                            "offset_ms": round(float(chunk.get("offset", 0)) / 10000.0, 2),
+                            "duration_ms": round(float(chunk.get("duration", 0)) / 10000.0, 2),
+                        }
+                    )
+            path.write_bytes(bytes(audio_bytes))
+            return words
+
         await communicate.save(str(path))
+        return []
 
     def _edge_rate(self) -> str:
         percent = round((self.config.speed - 1.0) * 100)

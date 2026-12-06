@@ -112,6 +112,10 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
             profile.voice = normalize_dubbing_voice(provider, resolved["model"], profile.voice)
     fit_mode, max_speed = _resolve_timing(config)
     mix_original_audio, original_audio_volume = _resolve_audio_mix(config)
+    configured_speed = float(get(config, "dubbing.speed", 1.0))
+    preset_name = get(config, "dubbing.preset", "")
+    if preset_name and abs(configured_speed - 1.0) < 1e-6:
+        configured_speed = get_dubbing_preset(preset_name).default_speed
     return DubbingConfig(
         provider=provider,
         api_key=get(config, "dubbing.api_key", ""),
@@ -120,7 +124,7 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         voice=resolved["voice"],
         response_format=get(config, "dubbing.response_format", "mp3"),
         sample_rate=int(get(config, "dubbing.sample_rate", 32000)),
-        speed=float(get(config, "dubbing.speed", 1.0)),
+        speed=configured_speed,
         gain=float(get(config, "dubbing.gain", 0)),
         use_cache=bool(get(config, "dubbing.use_cache", True)),
         tts_workers=int(get(config, "dubbing.tts_workers", 5)),

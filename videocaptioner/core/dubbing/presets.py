@@ -45,6 +45,7 @@ EDGE_VOICE_ALIASES = {
     "yunjian": "zh-CN-YunjianNeural",
     "yunxi": "zh-CN-YunxiNeural",
     "yunyang": "zh-CN-YunyangNeural",
+    "brian": "en-US-BrianMultilingualNeural",
     "jenny": "en-US-JennyNeural",
     "guy": "en-US-GuyNeural",
     "aria": "en-US-AriaNeural",
@@ -59,6 +60,7 @@ class DubbingPreset:
     model: str
     voice: str
     style_prompt: str = ""
+    default_speed: float = 1.0
 
 
 PRESETS: dict[str, DubbingPreset] = {
@@ -123,6 +125,14 @@ PRESETS: dict[str, DubbingPreset] = {
         api_base="",
         model="edge-tts",
         voice=EDGE_VOICE_ALIASES["yunxi"],
+    ),
+    "edge-bilingual-male": DubbingPreset(
+        name="edge-bilingual-male",
+        provider="edge",
+        api_base="",
+        model="edge-tts",
+        voice=EDGE_VOICE_ALIASES["brian"],
+        default_speed=1.15,
     ),
     "edge-en-female": DubbingPreset(
         name="edge-en-female",
