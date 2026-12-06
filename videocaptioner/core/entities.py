@@ -21,6 +21,7 @@ class SubtitleProcessData:
     original_text: str
     translated_text: str = ""
     optimized_text: str = ""
+    raw_text: str = ""
 
 
 class SupportedAudioFormats(Enum):

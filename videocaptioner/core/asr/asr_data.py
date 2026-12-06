@@ -51,12 +51,18 @@ def handle_long_path(path: str) -> str:
 
 class ASRDataSeg:
     def __init__(
-        self, text: str, start_time: int, end_time: int, translated_text: str = ""
+        self,
+        text: str,
+        start_time: int,
+        end_time: int,
+        translated_text: str = "",
+        raw_text: str = "",
     ):
         self.text = text
         self.translated_text = translated_text
         self.start_time = start_time
         self.end_time = end_time
+        self.raw_text = raw_text
 
     def to_srt_ts(self) -> str:
         """Convert to SRT timestamp format"""
@@ -309,12 +315,15 @@ class ASRData:
         """Convert to JSON format"""
         result_json = {}
         for i, segment in enumerate(self.segments, 1):
-            result_json[str(i)] = {
+            entry = {
                 "start_time": segment.start_time,
                 "end_time": segment.end_time,
                 "original_subtitle": segment.text,
                 "translated_subtitle": segment.translated_text,
             }
+            if segment.raw_text and segment.raw_text != segment.text:
+                entry["raw_subtitle"] = segment.raw_text
+            result_json[str(i)] = entry
         return result_json
 
     def to_ass(
@@ -557,9 +566,10 @@ class ASRData:
             segment_data = json_data[i]
             segment = ASRDataSeg(
                 text=segment_data["original_subtitle"],
-                translated_text=segment_data["translated_subtitle"],
+                translated_text=segment_data.get("translated_subtitle", ""),
                 start_time=segment_data["start_time"],
                 end_time=segment_data["end_time"],
+                raw_text=segment_data.get("raw_subtitle", ""),
             )
             segments.append(segment)
         return ASRData(segments)

@@ -384,7 +384,7 @@ class SubtitleOptimizer:
         original_segments: List[ASRDataSeg],
         optimized_dict: Dict[str, str],
     ) -> List[ASRDataSeg]:
-        """从优化字典创建新的ASRDataSeg列表
+        """从优化字典创建新的ASRDataSeg列表（保留原始ASR识别证据）
 
         Args:
             original_segments: 原始Subtitle segment列表
@@ -398,6 +398,8 @@ class SubtitleOptimizer:
                 text=optimized_dict.get(str(i), seg.text),
                 start_time=seg.start_time,
                 end_time=seg.end_time,
+                translated_text=seg.translated_text,
+                raw_text=seg.raw_text or seg.text,
             )
             for i, seg in enumerate(original_segments, 1)
         ]
