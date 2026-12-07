@@ -598,3 +598,174 @@ def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):
     optimize_res = _run_case(optimize=True, target_language=None)
     assert optimize_res["subtitle_called"] is True
     assert optimize_res["word_timestamps"] is True
+
+
+def test_process_subtitle_only_delivers_explicit_output_when_step2_skipped(tmp_path, monkeypatch):
+    audio = tmp_path / "fixture.wav"
+    audio.write_bytes(b"fake-wav")
+    explicit_out = tmp_path / "processed.srt"
+    observed: dict = {}
+
+    def fake_transcribe(tr_args, cfg):
+        observed["word_timestamps"] = tr_args.word_timestamps
+        observed["output"] = tr_args.output
+        Path(tr_args.output).write_text("1\n00:00:00,000 --> 00:00:01,400\nComplete sentence.\n", encoding="utf-8")
+        return EXIT.SUCCESS
+
+    mock_subtitle = MagicMock()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", fake_transcribe)
+    monkeypatch.setattr("videocaptioner.cli.commands.subtitle.run", mock_subtitle)
+
+    args = Namespace(
+        input=str(audio),
+        output=str(explicit_out),
+        verbose=False,
+        quiet=True,
+        config=None,
+        optimize=False,
+        no_optimize=True,
+        no_translate=False,
+        no_split=False,
+        no_synthesize=True,
+        dub=False,
+        dub_only=False,
+        translator=None,
+        target_language=None,
+    )
+    ret = process_cmd.run(args, build_config())
+
+    assert ret == EXIT.SUCCESS
+    assert observed["word_timestamps"] is False
+    assert observed["output"] == str(explicit_out)
+    assert explicit_out.exists()
+    assert "Complete sentence." in explicit_out.read_text(encoding="utf-8")
+    mock_subtitle.assert_not_called()
+
+
+def test_process_subtitle_only_delivers_explicit_output_when_step2_runs(tmp_path, monkeypatch):
+    audio = tmp_path / "fixture.wav"
+    audio.write_bytes(b"fake-wav")
+    explicit_out = tmp_path / "fixture.srt"  # deliberately matches default Step 1 name
+    captured: dict = {}
+
+    def fake_transcribe(tr_args, cfg):
+        captured["tr_output"] = tr_args.output
+        captured["word_timestamps"] = tr_args.word_timestamps
+        Path(tr_args.output).write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+        return EXIT.SUCCESS
+
+    def fake_subtitle(sub_args, sub_cfg):
+        captured["sub_input"] = sub_args.input
+        captured["sub_output"] = sub_args.output
+        Path(sub_args.output).write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return EXIT.SUCCESS
+
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", fake_transcribe)
+    monkeypatch.setattr("videocaptioner.cli.commands.subtitle.run", fake_subtitle)
+
+    args = Namespace(
+        input=str(audio),
+        output=str(explicit_out),
+        verbose=False,
+        quiet=True,
+        config=None,
+        optimize=False,
+        no_optimize=False,
+        no_translate=False,
+        no_split=False,
+        no_synthesize=True,
+        dub=False,
+        dub_only=False,
+        translator="llm",
+        target_language="zh-Hans",
+    )
+    ret = process_cmd.run(args, _make_llm_config())
+
+    assert ret == EXIT.SUCCESS
+    assert captured["word_timestamps"] is True
+    assert captured["tr_output"] != str(explicit_out)
+    assert captured["sub_input"] == captured["tr_output"]
+    assert captured["sub_output"] == str(explicit_out)
+    assert explicit_out.exists()
+    assert "你好" in explicit_out.read_text(encoding="utf-8")
+
+
+def test_process_refuses_to_overwrite_input_file(tmp_path, monkeypatch):
+    audio = tmp_path / "fixture.wav"
+    audio.write_bytes(b"original-audio-bytes")
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"original-video-bytes")
+
+    mock_transcribe = MagicMock()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", mock_transcribe)
+
+    # Subtitle-only mode pointing -o at the input audio file
+    audio_args = Namespace(
+        input=str(audio),
+        output=str(audio),
+        verbose=False,
+        quiet=True,
+        config=None,
+        optimize=False,
+        no_optimize=True,
+        no_translate=False,
+        no_split=False,
+        no_synthesize=True,
+        dub=False,
+        dub_only=False,
+        translator=None,
+        target_language=None,
+    )
+    assert process_cmd.run(audio_args, build_config()) == EXIT.USAGE_ERROR
+    assert audio.read_bytes() == b"original-audio-bytes"
+
+    # Full synthesis mode pointing -o at the input video file
+    video_args = Namespace(
+        input=str(video),
+        output=str(video),
+        verbose=False,
+        quiet=True,
+        config=None,
+        optimize=False,
+        no_optimize=True,
+        no_translate=False,
+        no_split=False,
+        no_synthesize=False,
+        dub=False,
+        dub_only=False,
+        translator=None,
+        target_language=None,
+    )
+    assert process_cmd.run(video_args, build_config()) == EXIT.USAGE_ERROR
+    assert video.read_bytes() == b"original-video-bytes"
+    mock_transcribe.assert_not_called()
+
+
+def test_process_subtitle_only_rejects_invalid_output_extension(tmp_path, monkeypatch):
+    audio = tmp_path / "fixture.wav"
+    audio.write_bytes(b"fake-wav")
+    mock_transcribe = MagicMock()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", mock_transcribe)
+
+    args = Namespace(
+        input=str(audio),
+        output=str(tmp_path / "bad.mp4"),
+        verbose=False,
+        quiet=True,
+        config=None,
+        optimize=False,
+        no_optimize=True,
+        no_translate=False,
+        no_split=False,
+        no_synthesize=True,
+        dub=False,
+        dub_only=False,
+        translator=None,
+        target_language=None,
+    )
+    assert process_cmd.run(args, build_config()) == EXIT.USAGE_ERROR
+    mock_transcribe.assert_not_called()

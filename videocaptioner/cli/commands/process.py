@@ -80,20 +80,46 @@ def run(args: Namespace, config: dict) -> int:
     total_steps = 2 + (0 if no_synthesize else 1) + (1 if do_dub else 0)
     current_step = 1
     final_output_path = _resolve_final_output_path(out_arg, out_dir, path, do_dub, no_synthesize, is_audio_input)
+    is_subtitle_only = no_synthesize and not do_dub
+    explicit_subtitle_out = _resolve_explicit_subtitle_output(out_arg) if is_subtitle_only else None
+    if explicit_subtitle_out is not None:
+        if explicit_subtitle_out.resolve() == path.resolve():
+            output.error(f"Output path must not overwrite input file: {explicit_subtitle_out}")
+            return EXIT.USAGE_ERROR
+        from videocaptioner.cli.validators import validate_output_format
+        err = validate_output_format(explicit_subtitle_out)
+        if err is not None:
+            return err
+    elif not is_subtitle_only and Path(final_output_path).resolve() == path.resolve():
+        output.error(f"Output path must not overwrite input file: {final_output_path}")
+        return EXIT.USAGE_ERROR
+
     dubbed_video_path: str | None = None
 
     # Step 1: Transcribe
     if not quiet:
         output.info(f"Step {current_step}/{total_steps}: Transcribing...")
-    subtitle_path = str(out_dir / f"{path.stem}.srt")
 
     # Word timestamps are useful for semantic splitting/optimization in Step 2,
     # but must NOT be requested when Step 2 is skipped (otherwise raw word cues
     # would leak straight into dubbing/synthesis).
     will_run_subtitle = not no_optimize or not no_translate
     need_word_ts = will_run_subtitle and not (no_optimize and no_split)
+    out_fmt = get(config, "output.format", "srt")
+
+    if explicit_subtitle_out is not None and not will_run_subtitle:
+        subtitle_path = str(explicit_subtitle_out)
+        tr_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+    else:
+        default_sub_ext = out_fmt if (is_subtitle_only and not will_run_subtitle) else "srt"
+        candidate_sub = out_dir / f"{path.stem}.{default_sub_ext}"
+        if explicit_subtitle_out is not None and candidate_sub.resolve() == explicit_subtitle_out.resolve():
+            candidate_sub = out_dir / f"{path.stem}_asr.srt"
+        subtitle_path = str(candidate_sub)
+        tr_format = default_sub_ext
+
     tr_args = Namespace(
-        input=str(path), output=subtitle_path, format="srt", word_timestamps=need_word_ts,
+        input=str(path), output=subtitle_path, format=tr_format, word_timestamps=need_word_ts,
         verbose=verbose, quiet=quiet, config=getattr(args, "config", None),
         asr=getattr(args, "asr", None), language=getattr(args, "language", None),
         fw_model=None, fw_device=None, fw_vad_method=None, fw_vad_threshold=None,
@@ -113,7 +139,13 @@ def run(args: Namespace, config: dict) -> int:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Processing subtitles...")
 
-        processed_path = str(out_dir / f"{path.stem}_processed.srt")
+        if explicit_subtitle_out is not None:
+            processed_path = str(explicit_subtitle_out)
+            sub_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+        else:
+            processed_ext = out_fmt if is_subtitle_only else "srt"
+            processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
+            sub_format = out_fmt
         resolved_metadata_file = str(
             getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or ""
         )
@@ -134,7 +166,7 @@ def run(args: Namespace, config: dict) -> int:
         sub_args = Namespace(
             input=subtitle_path,
             output=processed_path,
-            format=get(config, "output.format", "srt"),
+            format=sub_format,
             optimize=not no_optimize,
             no_optimize=no_optimize,
             no_translate=no_translate,
@@ -273,6 +305,20 @@ def run(args: Namespace, config: dict) -> int:
     if not quiet:
         output.success("Pipeline complete!")
     return EXIT.SUCCESS
+
+
+def _resolve_explicit_subtitle_output(out_arg: str | None) -> Path | None:
+    """Return explicit file path when -o targets a subtitle file rather than a directory."""
+    if not out_arg:
+        return None
+    if out_arg.endswith(("/", "\\")):
+        return None
+    out_path = Path(out_arg)
+    if out_path.is_dir():
+        return None
+    if out_path.suffix:
+        return out_path
+    return None
 
 
 def _resolve_final_output_path(
