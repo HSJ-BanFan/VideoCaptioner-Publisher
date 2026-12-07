@@ -134,7 +134,9 @@ def _validate_split_result(
     merged_cleaned = _norm_punct_ws(merged)
 
     # 使用SequenceMatcher计算相似度和差异
-    matcher = difflib.SequenceMatcher(None, original_cleaned, merged_cleaned)
+    matcher = difflib.SequenceMatcher(
+        None, original_cleaned, merged_cleaned, autojunk=False
+    )
     similarity_ratio = matcher.ratio()
 
     # 允许98%以上的相似度（容忍少量标点或空格差异）
