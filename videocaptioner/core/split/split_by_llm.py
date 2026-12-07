@@ -116,7 +116,7 @@ def _validate_split_result(
     # 检查内容是否被修改（使用difflib精确定位差异，允许标点旁纯空白规范化差异）
     def _norm_punct_ws(s: str) -> str:
         s = re.sub(r"\s+", " ", s).strip()
-        return re.sub(r"\s*([,.;:?!，。！？；：])\s*", r"\1", s)
+        return re.sub(r"\s*([,.;:?!，。！？；：\"'“”‘’()\[\]{}（）【】《》「」『』—…-])\s*", r"\1", s)
 
     original_cleaned = _norm_punct_ws(original_text)
     text_is_cjk = is_mainly_cjk(original_cleaned)
