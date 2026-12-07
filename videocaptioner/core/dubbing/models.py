@@ -88,6 +88,8 @@ class DubbingConfig:
     mix_original_audio: bool = False
     original_audio_volume: float = 0.25
     dubbed_audio_volume: float = 1.0
+    display_max_cjk: int = 24
+    display_soft_tolerance: int = 2
 
 
 @dataclass

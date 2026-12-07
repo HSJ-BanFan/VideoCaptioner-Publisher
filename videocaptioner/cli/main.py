@@ -155,11 +155,11 @@ def _build_subtitle_parser(subparsers) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Process subtitle files with up to 3 steps:\n"
-            "  1. Split — Re-segment subtitles by semantic boundaries (LLM)\n"
-            "  2. Optimize — Fix ASR errors, punctuation, formatting (LLM)\n"
+            "  1. Group/Split — Group words into complete sentences (or legacy LLM split)\n"
+            "  2. Optimize — Fix ASR errors, punctuation, formatting (LLM, optional)\n"
             "  3. Translate — Translate to another language (LLM, Bing, or Google)\n\n"
-            "By default, optimize and split are enabled, translation is disabled.\n"
-            "Use --translator or --target-language to enable translation.\n"
+            "By default, sentence-first grouping is enabled while optimize and translation are disabled.\n"
+            "Use --optimize to enable LLM polish, and --translator or --target-language to enable translation.\n"
             "Bing and Google translators are free, LLM requires an API key."
         ),
     )
@@ -176,9 +176,12 @@ def _build_subtitle_parser(subparsers) -> None:
     _add_output_options(p)
 
     proc = p.add_argument_group("Processing options")
+    proc.add_argument("--optimize", action="store_true", help="Enable LLM subtitle optimization (off by default)")
     proc.add_argument("--no-optimize", action="store_true", help="Skip LLM subtitle optimization")
     proc.add_argument("--no-translate", action="store_true", help="Skip translation")
     proc.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
+    proc.add_argument("--display-split", action="store_true",
+                      help="Split long translated sentences for display (for subtitle-only export without dubbing)")
 
     trans = p.add_argument_group("Translation options")
     trans.add_argument(
@@ -193,6 +196,14 @@ def _build_subtitle_parser(subparsers) -> None:
     )
     trans.add_argument("--reflect", action="store_true",
                        help="Enable reflective translation (LLM only, higher quality)")
+    trans.add_argument("--glossary", metavar="FILE",
+                       help="Persistent domain glossary file (.csv, .txt, .json, .toml)")
+    trans.add_argument("--metadata-file", metavar="FILE",
+                       help="Video metadata JSON file (e.g. yt-dlp .info.json) for title/description/chapters")
+    trans.add_argument("--context-file", metavar="FILE",
+                       help="Pre-generated video context bundle (.context.json); skips automatic chapter scan")
+    trans.add_argument("--no-auto-glossary", action="store_true",
+                       help="Disable automatic chapter context and glossary scan")
 
     sub = p.add_argument_group("Subtitle options")
     sub.add_argument("--max-cjk", type=int, metavar="N", help="Max characters per line for CJK text (default: 18)")
@@ -208,8 +219,14 @@ def _build_subtitle_parser(subparsers) -> None:
         help="Subtitle layout for bilingual output (default: target-above)",
     )
 
-    # Hidden: --prompt-file (use --prompt instead)
+    # Hidden: --prompt-file (use --prompt instead) and advanced V1.3 tuning flags
     p.add_argument("--prompt-file", metavar="FILE", help=argparse.SUPPRESS)
+    p.add_argument("--legacy-split", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--chapter-minutes", type=int, metavar="N", help=argparse.SUPPRESS)
+    p.add_argument("--no-echo-anchoring", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-targeted-repair", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--max-repair-ratio", type=float, metavar="R", help=argparse.SUPPRESS)
+    p.add_argument("--display-max-cjk", type=int, metavar="N", help=argparse.SUPPRESS)
 
     p.set_defaults(func=_run_subtitle)
 
@@ -331,6 +348,7 @@ def _build_dub_parser(subparsers) -> None:
     p.add_argument("--mix-original-audio", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--original-audio-volume", type=float, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--dubbed-audio-volume", type=float, metavar="N", help=argparse.SUPPRESS)
+    p.add_argument("--display-max-cjk", type=int, metavar="N", help=argparse.SUPPRESS)
 
     _add_hidden_llm_options(p)
     p.set_defaults(func=_run_dub)
@@ -351,9 +369,12 @@ def _build_process_parser(subparsers) -> None:
     _add_output_options(p)
 
     pipe = p.add_argument_group("Pipeline options")
+    pipe.add_argument("--optimize", action="store_true", help="Enable AI subtitle polish (off by default)")
     pipe.add_argument("--no-optimize", action="store_true", help="Skip AI subtitle polish")
     pipe.add_argument("--no-translate", action="store_true", help="Skip translation")
     pipe.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
+    pipe.add_argument("--display-split", action="store_true",
+                      help="Split long translated sentences for display (ignored when --dub is active)")
     pipe.add_argument("--no-synthesize", action="store_true", help="Skip video synthesis (output subtitles only)")
     pipe.add_argument("--dub", action="store_true", help="Generate dubbed audio/video after subtitle processing")
     pipe.add_argument("--dub-only", action="store_true", help="Output only the dubbed result, skipping subtitle burn/embedding")
@@ -368,6 +389,14 @@ def _build_process_parser(subparsers) -> None:
     pipe.add_argument("--to", dest="target_language", metavar="CODE", help="Target language BCP 47 code")
     p.add_argument("--target-language", dest="target_language", metavar="CODE", help=argparse.SUPPRESS)
     pipe.add_argument("--reflect", action="store_true", help="Reflective translation (LLM only)")
+    pipe.add_argument("--glossary", metavar="FILE",
+                      help="Persistent domain glossary file (.csv, .txt, .json, .toml)")
+    pipe.add_argument("--metadata-file", metavar="FILE",
+                      help="Video metadata JSON file (e.g. yt-dlp .info.json)")
+    pipe.add_argument("--context-file", metavar="FILE",
+                      help="Pre-generated video context bundle (.context.json); skips automatic chapter scan")
+    pipe.add_argument("--no-auto-glossary", action="store_true",
+                      help="Disable automatic chapter context and glossary scan")
     pipe.add_argument("--quality", choices=["ultra", "high", "medium", "low"], help="Video quality (default: medium)")
     pipe.add_argument("--subtitle-mode", choices=["soft", "hard"], help="Subtitle mode (default: soft)")
     pipe.add_argument("--layout", choices=["target-above", "source-above", "target-only", "source-only"],
@@ -402,6 +431,12 @@ def _build_process_parser(subparsers) -> None:
     p.add_argument("--max-speed", type=float, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--mix-original-audio", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--rewrite-too-long", dest="rewrite_too_long", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--legacy-split", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--chapter-minutes", type=int, metavar="N", help=argparse.SUPPRESS)
+    p.add_argument("--no-echo-anchoring", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-targeted-repair", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--max-repair-ratio", type=float, metavar="R", help=argparse.SUPPRESS)
+    p.add_argument("--display-max-cjk", type=int, metavar="N", help=argparse.SUPPRESS)
 
     _add_style_options(p)
 
@@ -570,12 +605,22 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("whisper_api.prompt", getattr(args, "whisper_prompt", None))
 
     # Subtitle
+    if getattr(args, "optimize", False):
+        _set("subtitle.optimize", True)
     if getattr(args, "no_optimize", False):
         _set("subtitle.optimize", False)
     if getattr(args, "no_translate", False):
         _set("subtitle.translate", False)
     if getattr(args, "no_split", False):
         _set("subtitle.split", False)
+    if getattr(args, "legacy_split", False):
+        _set("subtitle.sentence_first", False)
+    if getattr(args, "display_split", False):
+        _set("subtitle.display_split", True)
+    display_max_cjk = getattr(args, "display_max_cjk", None)
+    if display_max_cjk is not None:
+        _set("subtitle.display_max_cjk", display_max_cjk)
+        _set("dubbing.display_max_cjk", display_max_cjk)
     _set("subtitle.max_word_count_cjk", getattr(args, "max_cjk", None))
     _set("subtitle.max_word_count_english", getattr(args, "max_english", None))
     _set("subtitle.thread_num", getattr(args, "thread_num", None))
@@ -586,6 +631,17 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("translate.target_language", getattr(args, "target_language", None))
     if getattr(args, "reflect", False):
         _set("translate.reflect", True)
+    _set("translate.glossary_file", getattr(args, "glossary", None))
+    _set("translate.metadata_file", getattr(args, "metadata_file", None))
+    _set("translate.context_file", getattr(args, "context_file", None))
+    if getattr(args, "no_auto_glossary", False):
+        _set("translate.auto_glossary", False)
+    _set("translate.chapter_minutes", getattr(args, "chapter_minutes", None))
+    if getattr(args, "no_echo_anchoring", False):
+        _set("translate.echo_anchoring", False)
+    if getattr(args, "no_targeted_repair", False):
+        _set("translate.targeted_repair", False)
+    _set("translate.max_repair_ratio", getattr(args, "max_repair_ratio", None))
 
     # Synthesize / Layout / Style
     _set("synthesize.subtitle_mode", getattr(args, "subtitle_mode", None))

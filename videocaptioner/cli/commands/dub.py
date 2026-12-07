@@ -141,6 +141,7 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         original_audio_volume=original_audio_volume,
         dubbed_audio_volume=float(get(config, "dubbing.dubbed_audio_volume", 1.0)),
         speaker_profiles=speaker_profiles,
+        display_max_cjk=int(get(config, "dubbing.display_max_cjk", 24)),
     )
 
 

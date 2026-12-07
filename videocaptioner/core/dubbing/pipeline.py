@@ -13,6 +13,7 @@ from videocaptioner.core.speech import (
     SynthesisRequest,
     create_speech_synthesizer,
 )
+from videocaptioner.core.split.sentence_grouper import split_chinese_clauses_balanced
 
 from .audio import (
     change_tempo,
@@ -31,6 +32,37 @@ _OPEN_END_CHARS = set("的得地从在把被向对给往于和与及或而但并
 _PUNC_END = tuple("，。！？；：、—…,.!?;:-")
 _SENTENCE_END = (".", "?", "!", "。", "！", "？")
 _CLAUSE_END = (".", "?", "!", ",", ";", ":", "—", "--", "，", "。", "！", "？", "；", "：")
+_MIN_DISPLAY_CUE_MS = 120
+_DISPLAY_GAP_MS = 10
+_TIMING_PROVENANCE_RANK = {
+    "group_exact": 0,
+    "word_boundary": 1,
+    "intra_word_interpolated": 2,
+    "group_estimated": 3,
+}
+
+
+def _combine_timing_provenance(a: str, b: str) -> str:
+    return a if _TIMING_PROVENANCE_RANK.get(a, 3) >= _TIMING_PROVENANCE_RANK.get(b, 3) else b
+
+
+def _clean_display_text(text: str) -> str:
+    stripped = text.strip()
+    return re.sub(r"[，。]+$", "", stripped).strip() or stripped
+
+
+def _join_display_texts(left: str, right: str) -> str:
+    left_s = left.strip()
+    right_s = right.strip()
+    if not left_s:
+        return right_s
+    if not right_s:
+        return left_s
+    if left_s.endswith(_PUNC_END):
+        return left_s + right_s
+    if re.search(r"[\u4e00-\u9fff]", left_s + right_s):
+        return left_s + "，" + right_s
+    return left_s + " " + right_s
 
 
 def _spoken_units(text: str) -> float:
@@ -94,6 +126,17 @@ class _PhraseGroup:
     speed_factor: float = 1.0
     word_boundaries: list[dict[str, Any]] = field(default_factory=list)
     warning: Optional[str] = None
+
+
+@dataclass
+class _DisplaySubCue:
+    start_ms: int
+    end_ms: int
+    rel_s: int
+    rel_e: int
+    text: str
+    start_prov: str
+    end_prov: str
 
 
 class DubbingPipeline:
@@ -179,7 +222,8 @@ class DubbingPipeline:
         )
 
         synced_srt_path = out_audio.with_suffix(".srt")
-        self._write_synced_srt(segments, synced_srt_path)
+        display_cues, display_timing_sources = self._build_display_cues_with_provenance(groups)
+        self._write_synced_srt(display_cues, synced_srt_path)
 
         out_video: Optional[Path] = None
         if video_path:
@@ -197,7 +241,14 @@ class DubbingPipeline:
             )
             out_video = Path(output_video_path)
 
-        self._write_report(out_audio.with_suffix(".dubbing.json"), segments, groups, warnings)
+        self._write_report(
+            out_audio.with_suffix(".dubbing.json"),
+            segments,
+            groups,
+            warnings,
+            display_cue_count=len(display_cues),
+            display_timing_sources=display_timing_sources,
+        )
         cb(100, "completed")
         return DubbingResult(
             audio_path=out_audio,
@@ -519,24 +570,95 @@ class DubbingPipeline:
 
             self._assign_segment_timings(grp)
 
-        # Prevent cross-group display subtitle overlap
+        # Prevent cross-group display subtitle overlap without stretching past audio bounds
         all_segs = [seg for grp in groups for seg in grp.segments]
         for idx in range(len(all_segs) - 1):
             cur_seg = all_segs[idx]
             nxt_seg = all_segs[idx + 1]
-            if cur_seg.dubbed_end_ms > nxt_seg.dubbed_start_ms - 10:
-                cur_seg.dubbed_end_ms = max(
-                    cur_seg.dubbed_start_ms + 120, nxt_seg.dubbed_start_ms - 10
-                )
+            s1 = cur_seg.dubbed_start_ms
+            s2 = nxt_seg.dubbed_start_ms
+            if cur_seg.dubbed_end_ms > s2:
+                if s2 - _DISPLAY_GAP_MS > s1:
+                    cur_seg.dubbed_end_ms = s2 - _DISPLAY_GAP_MS
+                elif s2 > s1:
+                    cur_seg.dubbed_end_ms = s2
+            elif (
+                cur_seg.dubbed_end_ms > s2 - _DISPLAY_GAP_MS
+                and s2 - _DISPLAY_GAP_MS >= s1 + _MIN_DISPLAY_CUE_MS
+            ):
+                cur_seg.dubbed_end_ms = s2 - _DISPLAY_GAP_MS
 
         return warnings
 
     @staticmethod
-    def _assign_segment_timings(grp: _PhraseGroup) -> None:
+    def _match_word_boundaries(grp: _PhraseGroup) -> list[tuple[int, int, float, float]]:
+        """Match TTS WordBoundary tokens sequentially onto character spans in ``grp.tts_text``."""
+        tts_text = str(getattr(grp, "tts_text", "") or "")
+        word_boundaries = getattr(grp, "word_boundaries", ()) or ()
+        matches: list[tuple[int, int, float, float]] = []
+        search_pos = 0
+        for wb in word_boundaries:
+            tok = str(wb.get("text", ""))
+            if not tok:
+                continue
+            pos = tts_text.find(tok, search_pos)
+            if pos == -1:
+                pos = tts_text.lower().find(tok.lower(), search_pos)
+            if pos != -1:
+                w_s = float(wb.get("offset_ms", 0.0))
+                w_e = w_s + float(wb.get("duration_ms", 0.0))
+                end_pos = min(len(tts_text), pos + len(tok))
+                if pos < end_pos:
+                    matches.append((pos, end_pos, w_s, w_e))
+                search_pos = pos + len(tok)
+        return matches
+
+    @classmethod
+    def _build_char_time_table(
+        cls,
+        grp: _PhraseGroup,
+    ) -> tuple[list[Optional[float]], list[Optional[float]]]:
+        """Map matched WordBoundary tokens to per-char raw timestamps.
+
+        Token start/end characters carry observed WordBoundary edges; interior
+        characters of multi-character tokens are linearly interpolated estimates.
+        """
+        tts_text = str(getattr(grp, "tts_text", "") or "")
+        char_start_raw: list[Optional[float]] = [None] * len(tts_text)
+        char_end_raw: list[Optional[float]] = [None] * len(tts_text)
+        for pos, end_pos, w_s, w_e in cls._match_word_boundaries(grp):
+            tok_len = max(1, end_pos - pos)
+            for p in range(pos, end_pos):
+                char_start_raw[p] = w_s + (w_e - w_s) * ((p - pos) / tok_len)
+                char_end_raw[p] = w_s + (w_e - w_s) * ((p - pos + 1) / tok_len)
+        return char_start_raw, char_end_raw
+
+    @classmethod
+    def _build_word_boundary_edge_masks(
+        cls,
+        grp: _PhraseGroup,
+    ) -> tuple[list[bool], list[bool]]:
+        """Mark which character indices sit on true WordBoundary token start/end edges."""
+        tts_text = str(getattr(grp, "tts_text", "") or "")
+        start_is_wb_edge: list[bool] = [False] * len(tts_text)
+        end_is_wb_edge: list[bool] = [False] * len(tts_text)
+        for pos, end_pos, _w_s, _w_e in cls._match_word_boundaries(grp):
+            start_is_wb_edge[pos] = True
+            end_is_wb_edge[end_pos - 1] = True
+        return start_is_wb_edge, end_is_wb_edge
+
+    @staticmethod
+    def _raw_ms_to_final(grp: _PhraseGroup, raw_ms: float) -> int:
         placed_s = grp.actual_start_ms
         actual_e = grp.actual_end_ms
-        trim_s = grp.trim_start_ms
         speed = max(0.1, grp.speed_factor)
+        mapped = placed_s + max(0.0, raw_ms - grp.trim_start_ms) / speed
+        return int(round(min(actual_e, max(placed_s, mapped))))
+
+    @classmethod
+    def _assign_segment_timings(cls, grp: _PhraseGroup) -> None:
+        placed_s = grp.actual_start_ms
+        actual_e = grp.actual_end_ms
         tts_text = grp.tts_text
 
         for seg in grp.segments:
@@ -555,44 +677,27 @@ class DubbingPipeline:
             seg.boundary_source = "group_exact"
             return
 
-        def raw_to_final(raw_ms: float) -> int:
-            mapped = placed_s + max(0.0, raw_ms - trim_s) / speed
-            return int(round(min(actual_e, max(placed_s, mapped))))
-
-        char_start_raw: list[Optional[float]] = [None] * len(tts_text)
-        char_end_raw: list[Optional[float]] = [None] * len(tts_text)
-        search_pos = 0
-        for wb in grp.word_boundaries:
-            tok = str(wb.get("text", ""))
-            if not tok:
-                continue
-            pos = tts_text.find(tok, search_pos)
-            if pos == -1:
-                pos = tts_text.lower().find(tok.lower(), search_pos)
-            if pos != -1:
-                w_s = float(wb.get("offset_ms", 0.0))
-                w_e = w_s + float(wb.get("duration_ms", 0.0))
-                tok_len = max(1, len(tok))
-                for p in range(pos, min(len(tts_text), pos + len(tok))):
-                    char_start_raw[p] = w_s + (w_e - w_s) * ((p - pos) / tok_len)
-                    char_end_raw[p] = w_s + (w_e - w_s) * ((p - pos + 1) / tok_len)
-                search_pos = pos + len(tok)
+        char_start_raw, char_end_raw = cls._build_char_time_table(grp)
 
         total_chars = max(1, len(tts_text))
         for k, (seg, (cs, ce)) in enumerate(zip(grp.segments, grp.char_spans)):
-            valid_s: list[float] = []
-            for p in range(cs, min(ce, len(char_start_raw))):
-                val_s = char_start_raw[p]
-                if val_s is not None:
-                    valid_s.append(val_s)
-            valid_e: list[float] = []
-            for p in range(cs, min(ce, len(char_end_raw))):
-                val_e = char_end_raw[p]
-                if val_e is not None:
-                    valid_e.append(val_e)
+            valid_s = [
+                val
+                for p in range(cs, min(ce, len(char_start_raw)))
+                if (val := char_start_raw[p]) is not None
+            ]
+            valid_e = [
+                val
+                for p in range(cs, min(ce, len(char_end_raw)))
+                if (val := char_end_raw[p]) is not None
+            ]
             if valid_s and valid_e:
-                s_ms = placed_s if k == 0 else raw_to_final(valid_s[0])
-                e_ms = actual_e if k == len(grp.segments) - 1 else raw_to_final(valid_e[-1])
+                s_ms = placed_s if k == 0 else cls._raw_ms_to_final(grp, valid_s[0])
+                e_ms = (
+                    actual_e
+                    if k == len(grp.segments) - 1
+                    else cls._raw_ms_to_final(grp, valid_e[-1])
+                )
                 seg.boundary_source = "edge_word_boundary"
             else:
                 ratio_s = cs / total_chars
@@ -601,25 +706,326 @@ class DubbingPipeline:
                 e_ms = int(round(placed_s + (actual_e - placed_s) * ratio_e))
                 seg.boundary_source = "char_proportional_estimate"
             seg.dubbed_start_ms = s_ms
-            seg.dubbed_end_ms = max(s_ms + 120, e_ms)
+            seg.dubbed_end_ms = min(actual_e, max(s_ms + 1, e_ms))
+            if (
+                seg.dubbed_end_ms < s_ms + _MIN_DISPLAY_CUE_MS
+                and s_ms + _MIN_DISPLAY_CUE_MS <= actual_e
+            ):
+                seg.dubbed_end_ms = s_ms + _MIN_DISPLAY_CUE_MS
 
         for k in range(len(grp.segments) - 1):
             cur_s = grp.segments[k]
             nxt_s = grp.segments[k + 1]
             if cur_s.dubbed_end_ms > nxt_s.dubbed_start_ms:
-                cur_s.dubbed_end_ms = max(cur_s.dubbed_start_ms + 80, nxt_s.dubbed_start_ms)
+                cur_s.dubbed_end_ms = (
+                    nxt_s.dubbed_start_ms
+                    if nxt_s.dubbed_start_ms > cur_s.dubbed_start_ms
+                    else cur_s.dubbed_start_ms + 1
+                )
             elif nxt_s.dubbed_start_ms - cur_s.dubbed_end_ms < 150:
                 cur_s.dubbed_end_ms = nxt_s.dubbed_start_ms
 
+    def _build_display_cues(
+        self, groups: list[_PhraseGroup]
+    ) -> list[tuple[int, int, str]]:
+        """Build zero-overlap, audio-boundary-safe display SRT cues after TTS sync.
+
+        - Sentences within display_max_cjk + display_soft_tolerance stay intact on 1 line.
+        - Longer fluent sentences are split at natural Chinese clauses and timed from
+          matched WordBoundary token edges (or intra-word linear interpolation when a split
+          falls inside a multi-character token, or proportional fallback when no
+          word_boundaries are available).
+        - Minimum display duration (120ms) is treated strictly as a reading preference:
+          short sub-cues are merged back into neighbors instead of stretching past audio
+          boundaries or creating overlaps.
+        """
+        cues, _ = self._build_display_cues_with_provenance(groups)
+        return cues
+
+    def _build_display_cues_with_provenance(
+        self, groups: list[_PhraseGroup]
+    ) -> tuple[list[tuple[int, int, str]], dict[str, int]]:
+        """Build display SRT cues together with timing provenance counts.
+
+        Provenance categories:
+        - ``group_exact``: unsplit single-segment group bounded directly by synthesized audio.
+        - ``word_boundary``: split/segment edges aligned directly on observed WordBoundary
+          token boundaries.
+        - ``intra_word_interpolated``: at least one cue edge linearly interpolated inside a
+          multi-character WordBoundary token.
+        - ``group_estimated``: at least one cue edge estimated proportionally without
+          WordBoundary coverage.
+        """
+        raw_cues: list[tuple[int, int, str, str]] = []
+        max_cjk = int(self.config.display_max_cjk)
+        tol = int(self.config.display_soft_tolerance)
+        audio_end_ms = max((int(grp.actual_end_ms) for grp in groups), default=0)
+
+        for grp in groups:
+            char_start_raw, char_end_raw = self._build_char_time_table(grp)
+            start_is_wb_edge, end_is_wb_edge = self._build_word_boundary_edge_masks(grp)
+            grp_end = int(grp.actual_end_ms)
+
+            for k, (seg, (cs, ce)) in enumerate(zip(grp.segments, grp.char_spans)):
+                raw_seg_text = seg.text_for_tts.strip()
+                seg_start = max(0, int(seg.dubbed_start_ms))
+                seg_end = int(seg.dubbed_end_ms)
+                if grp_end > seg_start:
+                    seg_end = min(seg_end, grp_end)
+                seg_dur = max(0, seg_end - seg_start)
+
+                if len(grp.segments) == 1:
+                    seg_start_prov = "group_exact"
+                    seg_end_prov = "group_exact"
+                else:
+                    seg_bs = str(getattr(seg, "boundary_source", "") or "")
+                    if seg_bs == "char_proportional_estimate":
+                        seg_start_prov = "group_exact" if k == 0 else "group_estimated"
+                        seg_end_prov = (
+                            "group_exact" if k == len(grp.segments) - 1 else "group_estimated"
+                        )
+                    else:
+                        seg_s_idx = [
+                            p
+                            for p in range(cs, min(ce, len(char_start_raw)))
+                            if char_start_raw[p] is not None
+                        ]
+                        seg_e_idx = [
+                            p
+                            for p in range(cs, min(ce, len(char_end_raw)))
+                            if char_end_raw[p] is not None
+                        ]
+                        if k == 0:
+                            seg_start_prov = "group_exact"
+                        elif seg_s_idx:
+                            first_p = seg_s_idx[0]
+                            seg_start_prov = (
+                                "word_boundary"
+                                if (first_p < len(start_is_wb_edge) and start_is_wb_edge[first_p])
+                                else "intra_word_interpolated"
+                            )
+                        else:
+                            seg_start_prov = "group_estimated"
+
+                        if k == len(grp.segments) - 1:
+                            seg_end_prov = "group_exact"
+                        elif seg_e_idx:
+                            last_p = seg_e_idx[-1]
+                            seg_end_prov = (
+                                "word_boundary"
+                                if (last_p < len(end_is_wb_edge) and end_is_wb_edge[last_p])
+                                else "intra_word_interpolated"
+                            )
+                        else:
+                            seg_end_prov = "group_estimated"
+
+                parts = split_chinese_clauses_balanced(
+                    raw_seg_text,
+                    max_display_cjk=max_cjk,
+                    soft_tolerance=tol,
+                )
+                if len(parts) <= 1 or seg_dur < _MIN_DISPLAY_CUE_MS * 2:
+                    prov = _combine_timing_provenance(seg_start_prov, seg_end_prov)
+                    raw_cues.append((seg_start, seg_end, _clean_display_text(raw_seg_text), prov))
+                    continue
+
+                seg_len = max(1, len(raw_seg_text))
+                sub_cues: list[_DisplaySubCue] = []
+                for p_idx, (sub_text, rel_s, rel_e) in enumerate(parts):
+                    abs_s = cs + rel_s
+                    abs_e = min(ce, cs + rel_e)
+                    s_hits = [
+                        (p, val)
+                        for p in range(abs_s, min(abs_e, len(char_start_raw)))
+                        if (val := char_start_raw[p]) is not None
+                    ]
+                    e_hits = [
+                        (p, val)
+                        for p in range(abs_s, min(abs_e, len(char_end_raw)))
+                        if (val := char_end_raw[p]) is not None
+                    ]
+                    if s_hits and e_hits:
+                        if p_idx == 0:
+                            s_ms = seg_start
+                            s_prov = seg_start_prov
+                        else:
+                            first_p, first_raw = s_hits[0]
+                            s_ms = min(
+                                seg_end, max(seg_start, self._raw_ms_to_final(grp, first_raw))
+                            )
+                            s_prov = (
+                                "word_boundary"
+                                if (first_p < len(start_is_wb_edge) and start_is_wb_edge[first_p])
+                                else "intra_word_interpolated"
+                            )
+
+                        if p_idx == len(parts) - 1:
+                            e_ms = seg_end
+                            e_prov = seg_end_prov
+                        else:
+                            last_p, last_raw = e_hits[-1]
+                            e_ms = min(seg_end, max(s_ms, self._raw_ms_to_final(grp, last_raw)))
+                            e_prov = (
+                                "word_boundary"
+                                if (last_p < len(end_is_wb_edge) and end_is_wb_edge[last_p])
+                                else "intra_word_interpolated"
+                            )
+                    else:
+                        if p_idx == 0:
+                            s_ms = seg_start
+                            s_prov = seg_start_prov
+                        else:
+                            s_ms = min(
+                                seg_end,
+                                max(
+                                    seg_start,
+                                    int(round(seg_start + seg_dur * (rel_s / seg_len))),
+                                ),
+                            )
+                            s_prov = "group_estimated"
+
+                        if p_idx == len(parts) - 1:
+                            e_ms = seg_end
+                            e_prov = seg_end_prov
+                        else:
+                            e_ms = min(
+                                seg_end,
+                                max(
+                                    s_ms,
+                                    int(round(seg_start + seg_dur * (rel_e / seg_len))),
+                                ),
+                            )
+                            e_prov = "group_estimated"
+
+                    sub_cues.append(
+                        _DisplaySubCue(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            rel_s=rel_s,
+                            rel_e=rel_e,
+                            text=_clean_display_text(sub_text),
+                            start_prov=s_prov,
+                            end_prov=e_prov,
+                        )
+                    )
+
+                # Enforce strict monotonicity & continuity within [seg_start, seg_end]
+                for j in range(1, len(sub_cues)):
+                    if sub_cues[j].start_ms < sub_cues[j - 1].start_ms:
+                        sub_cues[j].start_ms = sub_cues[j - 1].start_ms
+                        sub_cues[j].end_ms = max(sub_cues[j].end_ms, sub_cues[j].start_ms)
+                for j in range(len(sub_cues) - 1):
+                    nxt_s = sub_cues[j + 1].start_ms
+                    if sub_cues[j].end_ms > nxt_s or (nxt_s - sub_cues[j].end_ms < 150):
+                        sub_cues[j].end_ms = nxt_s
+                sub_cues[-1].end_ms = seg_end
+
+                # Merge any sub-cue shorter than 120ms into its neighbor instead of stretching
+                while len(sub_cues) > 1:
+                    shortest_idx = min(
+                        range(len(sub_cues)),
+                        key=lambda idx: sub_cues[idx].end_ms - sub_cues[idx].start_ms,
+                    )
+                    if (
+                        sub_cues[shortest_idx].end_ms - sub_cues[shortest_idx].start_ms
+                        >= _MIN_DISPLAY_CUE_MS
+                    ):
+                        break
+                    if shortest_idx == 0:
+                        left_idx = 0
+                    elif shortest_idx == len(sub_cues) - 1:
+                        left_idx = shortest_idx - 1
+                    else:
+                        left_dur = (
+                            sub_cues[shortest_idx - 1].end_ms
+                            - sub_cues[shortest_idx - 1].start_ms
+                        )
+                        right_dur = (
+                            sub_cues[shortest_idx + 1].end_ms
+                            - sub_cues[shortest_idx + 1].start_ms
+                        )
+                        left_idx = shortest_idx - 1 if left_dur <= right_dur else shortest_idx
+                    left_c = sub_cues[left_idx]
+                    right_c = sub_cues[left_idx + 1]
+                    merged_text = _clean_display_text(raw_seg_text[left_c.rel_s : right_c.rel_e])
+                    sub_cues[left_idx : left_idx + 2] = [
+                        _DisplaySubCue(
+                            start_ms=left_c.start_ms,
+                            end_ms=right_c.end_ms,
+                            rel_s=left_c.rel_s,
+                            rel_e=right_c.rel_e,
+                            text=merged_text,
+                            start_prov=left_c.start_prov,
+                            end_prov=right_c.end_prov,
+                        )
+                    ]
+
+                for sc in sub_cues:
+                    prov = _combine_timing_provenance(sc.start_prov, sc.end_prov)
+                    raw_cues.append((sc.start_ms, sc.end_ms, sc.text, prov))
+
+        # Cross-cue zero-overlap & audio-boundary-safe pass:
+        # guarantees 0 <= s_i < e_i <= s_{i+1} and e_i <= audio_end_ms without stretching
+        sanitized: list[tuple[int, int, str, str]] = []
+        for s2, e2, t2, p2 in raw_cues:
+            s2 = max(0, s2)
+            if audio_end_ms > 0:
+                e2 = min(e2, audio_end_ms)
+            if not sanitized:
+                if e2 > s2:
+                    sanitized.append((s2, e2, t2, p2))
+                elif audio_end_ms > 0 and s2 < audio_end_ms:
+                    sanitized.append((s2, audio_end_ms, t2, p2))
+                else:
+                    sanitized.append((s2, max(s2 + 1, e2), t2, p2))
+                continue
+
+            s1, e1, t1, p1 = sanitized[-1]
+            if s2 <= s1 or e2 <= s2:
+                merged_e = max(e1, e2)
+                if audio_end_ms > 0:
+                    merged_e = min(merged_e, audio_end_ms)
+                sanitized[-1] = (
+                    s1,
+                    merged_e,
+                    _join_display_texts(t1, t2),
+                    _combine_timing_provenance(p1, p2),
+                )
+                continue
+
+            if e1 > s2:
+                if s2 - _DISPLAY_GAP_MS > s1:
+                    e1 = s2 - _DISPLAY_GAP_MS
+                else:
+                    e1 = s2
+                sanitized[-1] = (s1, e1, t1, p1)
+            elif (
+                e1 > s2 - _DISPLAY_GAP_MS
+                and s2 - _DISPLAY_GAP_MS >= s1 + _MIN_DISPLAY_CUE_MS
+            ):
+                sanitized[-1] = (s1, s2 - _DISPLAY_GAP_MS, t1, p1)
+
+            sanitized.append((s2, e2, t2, p2))
+
+        timing_sources: dict[str, int] = {
+            "word_boundary": 0,
+            "intra_word_interpolated": 0,
+            "group_estimated": 0,
+            "group_exact": 0,
+        }
+        cues: list[tuple[int, int, str]] = []
+        for s, e, text, prov in sanitized:
+            cues.append((s, e, text))
+            timing_sources[prov] = timing_sources.get(prov, 0) + 1
+        return cues, timing_sources
+
     @staticmethod
-    def _write_synced_srt(segments: list[DubbingSegment], out_srt: Path) -> None:
+    def _write_synced_srt(cues: list[tuple[int, int, str]], out_srt: Path) -> None:
         lines: list[str] = []
-        for idx, seg in enumerate(segments, 1):
+        for idx, (start_ms, end_ms, text) in enumerate(cues, 1):
             lines.append(str(idx))
-            lines.append(
-                f"{_ms_to_srt_time(seg.dubbed_start_ms)} --> {_ms_to_srt_time(seg.dubbed_end_ms)}"
-            )
-            lines.append(seg.text_for_tts)
+            lines.append(f"{_ms_to_srt_time(start_ms)} --> {_ms_to_srt_time(end_ms)}")
+            lines.append(text)
             lines.append("")
         out_srt.parent.mkdir(parents=True, exist_ok=True)
         out_srt.write_text("\n".join(lines), encoding="utf-8")
@@ -688,6 +1094,8 @@ class DubbingPipeline:
         segments: list[DubbingSegment],
         groups: list[_PhraseGroup],
         warnings: list[str],
+        display_cue_count: Optional[int] = None,
+        display_timing_sources: Optional[dict[str, int]] = None,
     ) -> None:
         payload = {
             "provider": self.config.provider,
@@ -699,6 +1107,19 @@ class DubbingPipeline:
             "merge_phrases": self.config.merge_phrases,
             "trim_silence": self.config.trim_silence,
             "group_count": len(groups),
+            "display_cue_count": (
+                display_cue_count if display_cue_count is not None else len(segments)
+            ),
+            "display_timing_sources": (
+                dict(display_timing_sources)
+                if display_timing_sources is not None
+                else {
+                    "word_boundary": 0,
+                    "intra_word_interpolated": 0,
+                    "group_estimated": 0,
+                    "group_exact": len(segments),
+                }
+            ),
             "warnings": warnings,
             "groups": [
                 {

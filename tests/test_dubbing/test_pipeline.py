@@ -1,10 +1,13 @@
 import json
+import re
 from pathlib import Path
 
 from pydub import AudioSegment
 from pydub.generators import Sine
 
-from videocaptioner.core.dubbing import DubbingConfig, DubbingPipeline
+from videocaptioner.cli.commands.dub import _build_dubbing_config
+from videocaptioner.core.dubbing import DubbingConfig, DubbingPipeline, DubbingSegment
+from videocaptioner.core.dubbing.pipeline import _PhraseGroup
 from videocaptioner.core.speech import SynthesisResult
 
 
@@ -237,3 +240,551 @@ def test_phrase_grouping_silence_trim_and_word_boundary_subtitle_sync(tmp_path, 
     assert res.segments[0].dubbed_start_ms < res.segments[0].dubbed_end_ms <= res.segments[1].dubbed_start_ms
     assert res.segments[1].dubbed_end_ms <= res.segments[2].dubbed_start_ms < res.segments[2].dubbed_end_ms
     assert res.subtitle_path is not None and res.subtitle_path.exists()
+
+
+def _parse_srt_cues(srt_path: Path) -> list[tuple[int, int, str]]:
+    """Parse an SRT file into (start_ms, end_ms, text) tuples."""
+    content = srt_path.read_text(encoding="utf-8").strip()
+    if not content:
+        return []
+    ts_re = re.compile(
+        r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})"
+    )
+
+    def to_ms(h: str, m: str, s: str, ms: str) -> int:
+        return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+
+    cues: list[tuple[int, int, str]] = []
+    for block in re.split(r"\r?\n\r?\n", content):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            continue
+        match = ts_re.match(lines[1])
+        assert match is not None, f"Invalid SRT timestamp line: {lines[1]}"
+        start_ms = to_ms(*match.groups()[:4])
+        end_ms = to_ms(*match.groups()[4:])
+        text = "\n".join(lines[2:])
+        cues.append((start_ms, end_ms, text))
+    return cues
+
+
+class SkewedWordBoundarySynthesizer:
+    """Synthesizes a fixed-duration tone with explicit non-uniform WordBoundary offsets."""
+
+    def __init__(self, duration_ms: int, second_clause_idx: int, second_clause_offset_ms: float):
+        self.calls: list[str] = []
+        self.duration_ms = duration_ms
+        self.second_clause_idx = second_clause_idx
+        self.second_clause_offset_ms = second_clause_offset_ms
+
+    def synthesize(self, request):
+        self.calls.append(request.text)
+        tone = (
+            Sine(220)
+            .to_audio_segment(duration=self.duration_ms, volume=-16.0)
+            .set_frame_rate(24000)
+        )
+        out = Path(request.output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tone.export(out, format="wav")
+
+        boundaries = []
+        first_part = request.text[: self.second_clause_idx]
+        second_part = request.text[self.second_clause_idx :]
+        first_step = (self.second_clause_offset_ms - 80.0) / max(1, len(first_part))
+        second_step = (self.duration_ms - self.second_clause_offset_ms) / max(1, len(second_part))
+
+        for idx, ch in enumerate(first_part):
+            if ch.strip() and ch not in "，。！？":
+                boundaries.append(
+                    {
+                        "text": ch,
+                        "offset_ms": round(idx * first_step, 2),
+                        "duration_ms": round(first_step, 2),
+                    }
+                )
+        for idx, ch in enumerate(second_part):
+            if ch.strip() and ch not in "，。！？":
+                boundaries.append(
+                    {
+                        "text": ch,
+                        "offset_ms": round(self.second_clause_offset_ms + idx * second_step, 2),
+                        "duration_ms": round(second_step, 2),
+                    }
+                )
+        return SynthesisResult(
+            output_path=str(out),
+            voice=request.voice or "zh-CN-YunxiNeural",
+            format="wav",
+            provider_metadata={},
+            word_boundaries=boundaries,
+        )
+
+
+def test_post_word_boundary_display_split_pins_to_exact_offset_ms(tmp_path, monkeypatch):
+    """36-char sentence stays 1 TTS call and 1 segment, while synced_srt splits into 2 cues pinned to WordBoundary offset_ms."""
+    long_sentence = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    assert len(long_sentence) == 36
+    split_idx = long_sentence.index("，") + 1
+    assert split_idx == 18
+    # Skewed timing: second clause begins at 3240ms (far from 50% proportional 2500ms)
+    second_clause_offset_ms = 3240.0
+
+    synth = SkewedWordBoundarySynthesizer(
+        duration_ms=5000,
+        second_clause_idx=split_idx,
+        second_clause_offset_ms=second_clause_offset_ms,
+    )
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: synth,
+    )
+
+    srt = tmp_path / "long.srt"
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:06,000\n{long_sentence}\n", encoding="utf-8")
+    out_wav = tmp_path / "long_dub.wav"
+
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        trim_silence=False,
+        display_max_cjk=24,
+        display_soft_tolerance=2,
+    )
+    result = DubbingPipeline(cfg).run(str(srt), str(out_wav), work_dir=str(tmp_path / "parts"))
+
+    # TTS synthesized the complete sentence in 1 single call; result.segments remains 1
+    assert synth.calls == [long_sentence]
+    assert len(result.segments) == 1
+    assert result.subtitle_path is not None and result.subtitle_path.exists()
+
+    cues = _parse_srt_cues(result.subtitle_path)
+    assert len(cues) == 2
+    assert cues[0][2] == "今天我想跟大家分享一种全新规划方法"
+    assert cues[1][2] == "能够让智能体稳定完成任意规模的任务"
+    # Strictly monotonic, non-overlapping, and cue 2 start pinned to exact WordBoundary offset_ms
+    assert cues[0][0] < cues[0][1] <= cues[1][0] < cues[1][1]
+    assert cues[1][0] == int(round(second_clause_offset_ms))
+
+    report = json.loads(out_wav.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report["group_count"] == 1
+    assert report["display_cue_count"] == 2
+    assert report["display_timing_sources"] == {
+        "word_boundary": 2,
+        "intra_word_interpolated": 0,
+        "group_estimated": 0,
+        "group_exact": 0,
+    }
+
+
+def test_post_word_boundary_display_split_with_silence_trim(tmp_path, monkeypatch):
+    """Single-segment group with default trim_silence=True still uses WordBoundary table for display cue flip."""
+    long_sentence = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    synth = PaddedToneSynthesizer(speech_ms_per_char=120)
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: synth,
+    )
+
+    srt = tmp_path / "long_trim.srt"
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:06,000\n{long_sentence}\n", encoding="utf-8")
+    out_wav = tmp_path / "long_trim_dub.wav"
+
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        trim_silence=True,
+        display_max_cjk=24,
+    )
+    result = DubbingPipeline(cfg).run(str(srt), str(out_wav), work_dir=str(tmp_path / "parts"))
+
+    assert synth.calls == [long_sentence]
+    assert len(result.segments) == 1
+    assert result.subtitle_path is not None
+    cues = _parse_srt_cues(result.subtitle_path)
+    assert len(cues) == 2
+    assert cues[0][0] < cues[0][1] <= cues[1][0] < cues[1][1]
+    # head_ms=220, head_guard_ms=35 -> trim_start_ms ~= 185; char 18 offset = 220 + 18*120 = 2380 -> ~2195ms
+    assert abs(cues[1][0] - (2380 - 185)) <= 15
+
+
+def test_short_22_char_sentence_stays_intact_at_display_max_cjk_24(tmp_path, monkeypatch):
+    """A 22-char fluent Chinese sentence stays intact as 1 display cue under display_max_cjk=24."""
+    short_sentence = "今天我们来演示，如何用智能体高效完成任务吧。"
+    assert len(short_sentence) == 22
+
+    synth = PaddedToneSynthesizer(speech_ms_per_char=120)
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: synth,
+    )
+
+    srt = tmp_path / "short22.srt"
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:04,000\n{short_sentence}\n", encoding="utf-8")
+    out_wav = tmp_path / "short22_dub.wav"
+
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        display_max_cjk=24,
+    )
+    result = DubbingPipeline(cfg).run(str(srt), str(out_wav), work_dir=str(tmp_path / "parts"))
+
+    assert synth.calls == [short_sentence]
+    assert len(result.segments) == 1
+    assert result.subtitle_path is not None
+    cues = _parse_srt_cues(result.subtitle_path)
+    assert len(cues) == 1
+    assert cues[0][2] == "今天我们来演示，如何用智能体高效完成任务吧"
+
+    report = json.loads(out_wav.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report["display_cue_count"] == 1
+    assert report["display_timing_sources"] == {
+        "word_boundary": 0,
+        "intra_word_interpolated": 0,
+        "group_estimated": 0,
+        "group_exact": 1,
+    }
+
+
+def test_display_max_cjk_zero_disables_display_splitting(tmp_path, monkeypatch):
+    """Setting display_max_cjk=0 disables post-WordBoundary display splitting even for 36-char sentences."""
+    long_sentence = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    assert len(long_sentence) == 36
+
+    synth = PaddedToneSynthesizer(speech_ms_per_char=120)
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: synth,
+    )
+
+    srt = tmp_path / "nosplit.srt"
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:06,000\n{long_sentence}\n", encoding="utf-8")
+    out_wav = tmp_path / "nosplit_dub.wav"
+
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        display_max_cjk=0,
+    )
+    result = DubbingPipeline(cfg).run(str(srt), str(out_wav), work_dir=str(tmp_path / "parts"))
+
+    assert synth.calls == [long_sentence]
+    assert len(result.segments) == 1
+    assert result.subtitle_path is not None
+    cues = _parse_srt_cues(result.subtitle_path)
+    assert len(cues) == 1
+    assert cues[0][2] == "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务"
+
+    report = json.loads(out_wav.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report["display_cue_count"] == 1
+
+
+def test_build_dubbing_config_forwards_display_max_cjk():
+    default_cfg = _build_dubbing_config({"dubbing": {"provider": "edge", "voice": "xiaoxiao"}}, {})
+    assert default_cfg.display_max_cjk == 24
+    assert default_cfg.display_soft_tolerance == 2
+
+    custom_cfg = _build_dubbing_config(
+        {"dubbing": {"provider": "edge", "voice": "xiaoxiao", "display_max_cjk": 15}}, {}
+    )
+    assert custom_cfg.display_max_cjk == 15
+
+    disabled_cfg = _build_dubbing_config(
+        {"dubbing": {"provider": "edge", "voice": "xiaoxiao", "display_max_cjk": 0}}, {}
+    )
+    assert disabled_cfg.display_max_cjk == 0
+
+
+def _make_mock_group(
+    group_id: int,
+    start_ms: int,
+    end_ms: int,
+    text: str,
+    *,
+    word_boundaries: list[dict] | None = None,
+    dubbed_start_ms: int | None = None,
+    dubbed_end_ms: int | None = None,
+) -> _PhraseGroup:
+    seg = DubbingSegment(
+        index=group_id,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        text=text,
+        dubbed_start_ms=start_ms if dubbed_start_ms is None else dubbed_start_ms,
+        dubbed_end_ms=end_ms if dubbed_end_ms is None else dubbed_end_ms,
+        boundary_source="group_exact",
+    )
+    return _PhraseGroup(
+        group_id=group_id,
+        segments=[seg],
+        tts_text=text,
+        char_spans=[(0, len(text))],
+        start_ms=start_ms,
+        end_ms=end_ms,
+        actual_start_ms=start_ms,
+        actual_end_ms=end_ms,
+        trim_start_ms=0,
+        speed_factor=1.0,
+        word_boundaries=list(word_boundaries or []),
+    )
+
+
+def _assert_cue_invariants(cues: list[tuple[int, int, str]], audio_end_ms: int) -> None:
+    assert cues
+    for idx, (s, e, text) in enumerate(cues):
+        assert text
+        assert 0 <= s < e, f"Cue {idx} invalid span: ({s}, {e})"
+        assert e <= audio_end_ms, f"Cue {idx} end {e} exceeds audio_end_ms {audio_end_ms}"
+        if idx > 0:
+            prev_e = cues[idx - 1][1]
+            assert prev_e <= s, f"Overlap between cue {idx - 1} end {prev_e} and cue {idx} start {s}"
+
+
+def test_display_cues_zero_overlap_on_short_adjacent_and_degenerate_segments(monkeypatch):
+    """Reproduces review #4: [0, 80] + [80, 230] must produce 0ms overlap and never stretch past bounds."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        display_max_cjk=24,
+    )
+    pipeline = DubbingPipeline(cfg)
+
+    # Exact review #4 counterexample: [0, 80] followed by [80, 230]
+    groups = [
+        _make_mock_group(1, 0, 80, "是。"),
+        _make_mock_group(2, 80, 230, "好。"),
+    ]
+    cues = pipeline._build_display_cues(groups)
+    assert len(cues) == 2
+    _assert_cue_invariants(cues, audio_end_ms=230)
+    assert cues[0][0] == 0 and cues[0][1] <= 80
+    assert cues[1][0] == 80 and cues[1][1] <= 230
+    assert cues[0][1] <= cues[1][0]
+
+    # Real overlap on short cues: [0, 95] + [80, 230]
+    overlapping_short = [
+        _make_mock_group(1, 0, 95, "是。"),
+        _make_mock_group(2, 80, 230, "好。"),
+    ]
+    cues_ov = pipeline._build_display_cues(overlapping_short)
+    assert len(cues_ov) == 2
+    _assert_cue_invariants(cues_ov, audio_end_ms=230)
+    assert cues_ov[0][1] == 70
+
+    # Ultra-short overlap where s2 - 10 <= s1: [0, 15] + [8, 230]
+    ultra_short = [
+        _make_mock_group(1, 0, 15, "是。"),
+        _make_mock_group(2, 8, 230, "好。"),
+    ]
+    cues_ultra = pipeline._build_display_cues(ultra_short)
+    assert len(cues_ultra) == 2
+    _assert_cue_invariants(cues_ultra, audio_end_ms=230)
+    assert cues_ultra[0] == (0, 8, "是")
+
+    # Degenerate same-start cues: [80, 120] + [80, 230] merge cleanly
+    same_start = [
+        _make_mock_group(1, 80, 120, "是。"),
+        _make_mock_group(2, 80, 230, "好。"),
+    ]
+    cues_same = pipeline._build_display_cues(same_start)
+    assert len(cues_same) == 1
+    _assert_cue_invariants(cues_same, audio_end_ms=230)
+    assert cues_same[0][0] == 80 and cues_same[0][1] == 230
+
+
+def test_display_cues_merge_tiny_subcue_instead_of_exceeding_audio_bounds(monkeypatch):
+    """Splitting a long sentence must never push a tiny tail sub-cue past seg.dubbed_end_ms / grp.actual_end_ms."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        display_max_cjk=24,
+    )
+    pipeline = DubbingPipeline(cfg)
+
+    long_sentence = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    split_idx = long_sentence.index("，") + 1
+
+    # Case 1: Second clause starts at 1940ms inside [0, 2000] -> 60ms tail (< 120ms) must merge, NOT stretch to 2060ms
+    wbs = [
+        {"text": long_sentence[: split_idx - 1], "offset_ms": 0.0, "duration_ms": 1900.0},
+        {"text": long_sentence[split_idx:-1], "offset_ms": 1940.0, "duration_ms": 60.0},
+    ]
+    grp = _make_mock_group(1, 0, 2000, long_sentence, word_boundaries=wbs)
+    cues, sources = pipeline._build_display_cues_with_provenance([grp])
+    assert len(cues) == 1
+    _assert_cue_invariants(cues, audio_end_ms=2000)
+    assert cues[0] == (0, 2000, long_sentence.rstrip("。"))
+    assert sources == {
+        "word_boundary": 0,
+        "intra_word_interpolated": 0,
+        "group_estimated": 0,
+        "group_exact": 1,
+    }
+
+    # Case 2: Total segment duration < 240ms ([0, 200]) stays unsplit inside [0, 200]
+    short_grp = _make_mock_group(1, 0, 200, long_sentence, word_boundaries=[])
+    cues_short = pipeline._build_display_cues([short_grp])
+    assert len(cues_short) == 1
+    _assert_cue_invariants(cues_short, audio_end_ms=200)
+    assert cues_short[0][0] == 0 and cues_short[0][1] == 200
+
+
+class CustomWordBoundarySynthesizer:
+    """Emits fixed-duration audio with caller-provided WordBoundary events."""
+
+    def __init__(self, duration_ms: int, word_boundaries: list[dict]):
+        self.calls: list[str] = []
+        self.duration_ms = duration_ms
+        self.word_boundaries = word_boundaries
+
+    def synthesize(self, request):
+        self.calls.append(request.text)
+        tone = (
+            Sine(220)
+            .to_audio_segment(duration=self.duration_ms, volume=-16.0)
+            .set_frame_rate(24000)
+        )
+        out = Path(request.output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tone.export(out, format="wav")
+        return SynthesisResult(
+            output_path=str(out),
+            voice=request.voice or "zh-CN-YunxiNeural",
+            format="wav",
+            provider_metadata={},
+            word_boundaries=list(self.word_boundaries),
+        )
+
+
+def test_display_timing_sources_report_distinguishes_wb_intra_word_and_estimated(
+    tmp_path, monkeypatch
+):
+    """Verify report distinguishes word_boundary edges, intra_word_interpolated cuts, and group_estimated fallbacks."""
+    # 1. Split falls strictly INSIDE a multi-character WordBoundary token -> intra_word_interpolated
+    unpunctuated = "今天我想跟大家分享一种全新规划方法能够让智能体稳定完成任意规模的任务"
+    # Single multi-char token spans the entire 34-char sentence, so any internal cut is intra-word interpolated
+    intra_synth = CustomWordBoundarySynthesizer(
+        duration_ms=4000,
+        word_boundaries=[{"text": unpunctuated, "offset_ms": 0.0, "duration_ms": 4000.0}],
+    )
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: intra_synth,
+    )
+    srt_intra = tmp_path / "intra.srt"
+    srt_intra.write_text(
+        f"1\n00:00:00,000 --> 00:00:05,000\n{unpunctuated}\n",
+        encoding="utf-8",
+    )
+    out_intra = tmp_path / "intra_dub.wav"
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        trim_silence=False,
+        display_max_cjk=24,
+    )
+    res_intra = DubbingPipeline(cfg).run(
+        str(srt_intra), str(out_intra), work_dir=str(tmp_path / "parts_intra")
+    )
+    assert res_intra.subtitle_path is not None
+    cues_intra = _parse_srt_cues(res_intra.subtitle_path)
+    assert len(cues_intra) == 2
+    _assert_cue_invariants(cues_intra, audio_end_ms=4000)
+    report_intra = json.loads(out_intra.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report_intra["display_cue_count"] == 2
+    assert report_intra["display_timing_sources"] == {
+        "word_boundary": 0,
+        "intra_word_interpolated": 2,
+        "group_estimated": 0,
+        "group_exact": 0,
+    }
+    assert sum(report_intra["display_timing_sources"].values()) == report_intra["display_cue_count"]
+
+    # 2. Split falls on real multi-char WordBoundary token edges -> word_boundary
+    long_sentence = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    split_idx = long_sentence.index("，") + 1
+    edge_synth = CustomWordBoundarySynthesizer(
+        duration_ms=5000,
+        word_boundaries=[
+            {"text": long_sentence[: split_idx - 1], "offset_ms": 0.0, "duration_ms": 2800.0},
+            {"text": long_sentence[split_idx:-1], "offset_ms": 2900.0, "duration_ms": 2100.0},
+        ],
+    )
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: edge_synth,
+    )
+    srt_edge = tmp_path / "edge.srt"
+    srt_edge.write_text(
+        f"1\n00:00:00,000 --> 00:00:06,000\n{long_sentence}\n",
+        encoding="utf-8",
+    )
+    out_edge = tmp_path / "edge_dub.wav"
+    res_edge = DubbingPipeline(cfg).run(
+        str(srt_edge), str(out_edge), work_dir=str(tmp_path / "parts_edge")
+    )
+    assert res_edge.subtitle_path is not None
+    cues_edge = _parse_srt_cues(res_edge.subtitle_path)
+    assert len(cues_edge) == 2
+    _assert_cue_invariants(cues_edge, audio_end_ms=5000)
+    assert cues_edge[1][0] == 2900
+    report_edge = json.loads(out_edge.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report_edge["display_timing_sources"] == {
+        "word_boundary": 2,
+        "intra_word_interpolated": 0,
+        "group_estimated": 0,
+        "group_exact": 0,
+    }
+
+    # 3. TTS provider with NO word_boundaries -> group_estimated
+    no_wb_synth = CustomWordBoundarySynthesizer(duration_ms=4000, word_boundaries=[])
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: no_wb_synth,
+    )
+    out_est = tmp_path / "est_dub.wav"
+    res_est = DubbingPipeline(cfg).run(
+        str(srt_edge), str(out_est), work_dir=str(tmp_path / "parts_est")
+    )
+    assert res_est.subtitle_path is not None
+    cues_est = _parse_srt_cues(res_est.subtitle_path)
+    assert len(cues_est) == 2
+    _assert_cue_invariants(cues_est, audio_end_ms=4000)
+    report_est = json.loads(out_est.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert report_est["display_timing_sources"] == {
+        "word_boundary": 0,
+        "intra_word_interpolated": 0,
+        "group_estimated": 2,
+        "group_exact": 0,
+    }
+    assert sum(report_est["display_timing_sources"].values()) == report_est["display_cue_count"]
