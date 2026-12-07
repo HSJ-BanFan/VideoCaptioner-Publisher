@@ -1,5 +1,6 @@
 import atexit
 import difflib
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Union
 
@@ -18,8 +19,18 @@ logger = setup_logger("subtitle_splitter")
 # ==================== 配置常量 ====================
 
 # 字数限制
-MAX_WORD_COUNT_CJK = 25  # CJK文本单行最大字数
-MAX_WORD_COUNT_ENGLISH = 18  # 英文文本单行最大单词数
+MAX_WORD_COUNT_CJK = 26  # CJK文本单行最大字数
+MAX_WORD_COUNT_ENGLISH = 20  # 英文文本单行最大单词数
+
+# 独立口水词前并入护栏
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.!?\s]*$",
+    re.I,
+)
+_LEADING_FILLER_MAX_DURATION_MS = 750
+_LEADING_FILLER_MAX_WORDS = 2
+_LEADING_FILLER_MAX_GAP_MS = 350
+_LEADING_FILLER_WORD_HEADROOM = 3
 
 # Segments阈值
 SEGMENT_WORD_THRESHOLD = 500  # 长文本Segments阈值(字数)
@@ -52,6 +63,93 @@ MATCH_SIMILARITY_THRESHOLD = 0.5  # 文本匹配相似度阈值
 MATCH_MAX_SHIFT = 30  # 匹配滑动窗口最大偏移
 MATCH_MAX_UNMATCHED = 5  # 允许的最大未匹配句子数
 MATCH_LARGE_SHIFT = 100  # 未匹配时的大偏移量
+
+
+def _merge_isolated_leading_fillers(
+    segments: List[ASRDataSeg],
+    *,
+    max_word_count_cjk: int = MAX_WORD_COUNT_CJK,
+    max_word_count_english: int = MAX_WORD_COUNT_ENGLISH,
+) -> List[ASRDataSeg]:
+    """Fold ultra-short standalone leading fillers (e.g. 'So,', 'Uh,') into the next segment.
+
+    Never touches genuine 1-word questions/exclamations ('Why?', 'What?', 'Stop!').
+    """
+    if len(segments) < 2:
+        return list(segments)
+
+    merged: List[ASRDataSeg] = [
+        ASRDataSeg(
+            text=seg.text,
+            start_time=seg.start_time,
+            end_time=seg.end_time,
+            translated_text=seg.translated_text,
+            raw_text=seg.raw_text,
+            words=list(seg.words) if seg.words is not None else None,
+        )
+        for seg in segments
+    ]
+
+    for i in range(len(merged) - 2, -1, -1):
+        cur = merged[i]
+        nxt = merged[i + 1]
+        cur_text = cur.text.strip()
+        nxt_text = nxt.text.strip()
+        if not cur_text or not nxt_text:
+            continue
+
+        duration = cur.end_time - cur.start_time
+        if duration < 0 or duration > _LEADING_FILLER_MAX_DURATION_MS:
+            continue
+        if count_words(cur_text) > _LEADING_FILLER_MAX_WORDS:
+            continue
+        if not _LEADING_FILLER_RE.match(cur_text):
+            continue
+
+        gap = nxt.start_time - cur.end_time
+        if gap > _LEADING_FILLER_MAX_GAP_MS:
+            continue
+
+        if is_mainly_cjk(cur_text) and is_mainly_cjk(nxt_text):
+            combined_text = f"{cur_text}{nxt_text}"
+        else:
+            combined_text = f"{cur_text} {nxt_text}"
+
+        max_words = (
+            max_word_count_cjk
+            if is_mainly_cjk(combined_text)
+            else max_word_count_english
+        )
+        if count_words(combined_text) > max_words + _LEADING_FILLER_WORD_HEADROOM:
+            continue
+
+        merged_words = None
+        if cur.words is not None or nxt.words is not None:
+            merged_words = (cur.words or [cur]) + (nxt.words or [nxt])
+
+        merged_translated = ""
+        if cur.translated_text or nxt.translated_text:
+            if is_mainly_cjk(cur.translated_text) and is_mainly_cjk(
+                nxt.translated_text
+            ):
+                merged_translated = (
+                    f"{cur.translated_text.strip()}{nxt.translated_text.strip()}"
+                )
+            else:
+                merged_translated = (
+                    f"{cur.translated_text.strip()} {nxt.translated_text.strip()}".strip()
+                )
+
+        merged[i + 1] = ASRDataSeg(
+            text=combined_text,
+            start_time=cur.start_time,
+            end_time=nxt.end_time,
+            translated_text=merged_translated,
+            words=merged_words,
+        )
+        del merged[i]
+
+    return merged
 
 
 def preprocess_segments(
@@ -159,6 +257,7 @@ class SubtitleSplitter:
 
             # 5. 合并并优化
             final_segments = self._merge_processed_segments(processed_segments)
+            final_segments = self._merge_isolated_leading_fillers(final_segments)
 
             return ASRData(final_segments)
 
@@ -598,6 +697,16 @@ class SubtitleSplitter:
 
         final_segments.sort(key=lambda seg: seg.start_time)
         return final_segments
+
+    def _merge_isolated_leading_fillers(
+        self, segments: List[ASRDataSeg]
+    ) -> List[ASRDataSeg]:
+        """Fold standalone leading filler fragments into the following semantic segment."""
+        return _merge_isolated_leading_fillers(
+            segments,
+            max_word_count_cjk=self.max_word_count_cjk,
+            max_word_count_english=self.max_word_count_english,
+        )
 
     def merge_short_segment(self, segments: List[ASRDataSeg]) -> None:
         """deprecated

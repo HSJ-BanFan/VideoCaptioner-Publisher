@@ -155,11 +155,11 @@ def _build_subtitle_parser(subparsers) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Process subtitle files with up to 3 steps:\n"
-            "  1. Group/Split — Group words into complete sentences (or legacy LLM split)\n"
-            "  2. Optimize — Fix ASR errors, punctuation, formatting (LLM, optional)\n"
+            "  1. Split — Segment word timestamps into natural spoken phrases\n"
+            "  2. Optimize — Fix ASR errors, punctuation, formatting (LLM, enabled by default)\n"
             "  3. Translate — Translate to another language (LLM, Bing, or Google)\n\n"
-            "By default, sentence-first grouping is enabled while optimize and translation are disabled.\n"
-            "Use --optimize to enable LLM polish, and --translator or --target-language to enable translation.\n"
+            "By default, semantic phrase splitting and LLM optimization are enabled while translation is disabled.\n"
+            "Use --no-optimize to skip LLM polish, and --translator or --target-language to enable translation.\n"
             "Bing and Google translators are free, LLM requires an API key."
         ),
     )
@@ -176,7 +176,7 @@ def _build_subtitle_parser(subparsers) -> None:
     _add_output_options(p)
 
     proc = p.add_argument_group("Processing options")
-    proc.add_argument("--optimize", action="store_true", help="Enable LLM subtitle optimization (off by default)")
+    proc.add_argument("--optimize", action="store_true", help="Enable LLM subtitle optimization (enabled by default)")
     proc.add_argument("--no-optimize", action="store_true", help="Skip LLM subtitle optimization")
     proc.add_argument("--no-translate", action="store_true", help="Skip translation")
     proc.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
@@ -206,8 +206,8 @@ def _build_subtitle_parser(subparsers) -> None:
                        help="Disable automatic chapter context and glossary scan")
 
     sub = p.add_argument_group("Subtitle options")
-    sub.add_argument("--max-cjk", type=int, metavar="N", help="Max characters per line for CJK text (default: 18)")
-    sub.add_argument("--max-english", type=int, metavar="N", help="Max words per line for English text (default: 12)")
+    sub.add_argument("--max-cjk", type=int, metavar="N", help="Max characters per line for CJK text (default: 26)")
+    sub.add_argument("--max-english", type=int, metavar="N", help="Max words per line for English text (default: 20)")
     sub.add_argument("--prompt", metavar="TEXT", help="Custom prompt for LLM optimization/translation")
     sub.add_argument("--thread-num", type=int, metavar="N", help="Number of concurrent threads (default: 4)")
     sub.add_argument("--batch-size", type=int, metavar="N", help="Batch size for processing (default: 20)")
@@ -221,6 +221,7 @@ def _build_subtitle_parser(subparsers) -> None:
 
     # Hidden: --prompt-file (use --prompt instead) and advanced V1.3 tuning flags
     p.add_argument("--prompt-file", metavar="FILE", help=argparse.SUPPRESS)
+    p.add_argument("--sentence-first", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--legacy-split", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--chapter-minutes", type=int, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--no-echo-anchoring", action="store_true", help=argparse.SUPPRESS)
@@ -369,7 +370,7 @@ def _build_process_parser(subparsers) -> None:
     _add_output_options(p)
 
     pipe = p.add_argument_group("Pipeline options")
-    pipe.add_argument("--optimize", action="store_true", help="Enable AI subtitle polish (off by default)")
+    pipe.add_argument("--optimize", action="store_true", help="Enable AI subtitle polish (enabled by default)")
     pipe.add_argument("--no-optimize", action="store_true", help="Skip AI subtitle polish")
     pipe.add_argument("--no-translate", action="store_true", help="Skip translation")
     pipe.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
@@ -431,6 +432,7 @@ def _build_process_parser(subparsers) -> None:
     p.add_argument("--max-speed", type=float, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--mix-original-audio", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--rewrite-too-long", dest="rewrite_too_long", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--sentence-first", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--legacy-split", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--chapter-minutes", type=int, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--no-echo-anchoring", action="store_true", help=argparse.SUPPRESS)
@@ -613,6 +615,8 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
         _set("subtitle.translate", False)
     if getattr(args, "no_split", False):
         _set("subtitle.split", False)
+    if getattr(args, "sentence_first", False):
+        _set("subtitle.sentence_first", True)
     if getattr(args, "legacy_split", False):
         _set("subtitle.sentence_first", False)
     if getattr(args, "display_split", False):

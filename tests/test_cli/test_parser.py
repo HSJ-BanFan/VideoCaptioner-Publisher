@@ -112,7 +112,15 @@ class TestSubtitleParser:
         out = capsys.readouterr().out
         for flag in ("--optimize", "--glossary", "--metadata-file", "--context-file", "--no-auto-glossary", "--display-split"):
             assert flag in out
-        for hidden in ("--legacy-split", "--chapter-minutes", "--no-echo-anchoring", "--no-targeted-repair", "--max-repair-ratio", "--display-max-cjk"):
+        for hidden in (
+            "--sentence-first",
+            "--legacy-split",
+            "--chapter-minutes",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "--display-max-cjk",
+        ):
             assert hidden not in out
 
     def test_subtitle_v13_cli_overrides(self):
@@ -166,6 +174,16 @@ class TestSubtitleParser:
         overrides = _build_cli_overrides(args)
         assert overrides["subtitle"]["display_max_cjk"] == 0
         assert overrides["dubbing"]["display_max_cjk"] == 0
+
+    def test_subtitle_sentence_first_opt_in_and_legacy_override(self):
+        parser = build_parser()
+        args = parser.parse_args(["subtitle", "input.srt", "--sentence-first"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["sentence_first"] is True
+
+        args_both = parser.parse_args(["subtitle", "input.srt", "--sentence-first", "--legacy-split"])
+        overrides_both = _build_cli_overrides(args_both)
+        assert overrides_both["subtitle"]["sentence_first"] is False
 
 
 class TestSynthesizeParser:
@@ -235,7 +253,15 @@ class TestProcessParser:
         assert "--tts-api-base" not in out
         for flag in ("--optimize", "--glossary", "--metadata-file", "--context-file", "--no-auto-glossary", "--display-split"):
             assert flag in out
-        for hidden in ("--legacy-split", "--chapter-minutes", "--no-echo-anchoring", "--no-targeted-repair", "--max-repair-ratio", "--display-max-cjk"):
+        for hidden in (
+            "--sentence-first",
+            "--legacy-split",
+            "--chapter-minutes",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "--display-max-cjk",
+        ):
             assert hidden not in out
 
     def test_process_v13_cli_overrides(self):
@@ -276,6 +302,12 @@ class TestProcessParser:
         assert overrides["translate"]["echo_anchoring"] is False
         assert overrides["translate"]["targeted_repair"] is False
         assert overrides["translate"]["max_repair_ratio"] == pytest.approx(0.03)
+
+    def test_process_sentence_first_opt_in_override(self):
+        parser = build_parser()
+        args = parser.parse_args(["process", "video.mp4", "--sentence-first"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["sentence_first"] is True
 
 
 class TestDubParser:

@@ -14,7 +14,7 @@ def run(args: Namespace, config: dict) -> int:
     verbose = getattr(args, "verbose", False)
     quiet = getattr(args, "quiet", False)
 
-    want_optimize = bool(get(config, "subtitle.optimize", False))
+    want_optimize = bool(get(config, "subtitle.optimize", True))
     if getattr(args, "optimize", False):
         want_optimize = True
     if getattr(args, "no_optimize", False):
@@ -142,6 +142,11 @@ def run(args: Namespace, config: dict) -> int:
         if explicit_subtitle_out is not None:
             processed_path = str(explicit_subtitle_out)
             sub_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+        elif do_dub:
+            # Preserve both original_subtitle (source_text) and spoken Chinese punctuation (。？！)
+            # in JSON so DubbingPipeline never loses sentence boundaries.
+            processed_path = str(out_dir / f"{path.stem}_processed.json")
+            sub_format = "json"
         else:
             processed_ext = out_fmt if is_subtitle_only else "srt"
             processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
@@ -160,6 +165,8 @@ def run(args: Namespace, config: dict) -> int:
         )
         sub_config = deepcopy(config)
         sub_config.setdefault("subtitle", {})["display_split"] = effective_display_split
+        if do_dub and explicit_subtitle_out is None:
+            sub_config.setdefault("output", {})["format"] = "json"
         if resolved_metadata_file:
             sub_config.setdefault("translate", {})["metadata_file"] = resolved_metadata_file
 
@@ -171,6 +178,7 @@ def run(args: Namespace, config: dict) -> int:
             no_optimize=no_optimize,
             no_translate=no_translate,
             no_split=no_split,
+            sentence_first=getattr(args, "sentence_first", False),
             legacy_split=getattr(args, "legacy_split", False),
             display_split=effective_display_split,
             display_max_cjk=getattr(args, "display_max_cjk", None),
@@ -215,7 +223,9 @@ def run(args: Namespace, config: dict) -> int:
             output.info(f"Step {current_step}/{total_steps}: Dubbing...")
 
         is_audio = path.suffix.lstrip(".").lower() in audio_extensions
-        if not no_translate:
+        if Path(subtitle_path).suffix.lower() == ".json":
+            text_track = "target" if not no_translate else "original"
+        elif not no_translate:
             layout_for_dub = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
             text_track = "second" if layout_for_dub == "source-above" else "first"
         else:
@@ -273,10 +283,19 @@ def run(args: Namespace, config: dict) -> int:
         dubbed_video_path = dub_video_path
         # Sync subtitle timestamps to actual dubbed speech schedule for downstream video synthesis
         dub_report_path = Path(dub_audio_path).with_suffix(".dubbing.json")
+        synced_srt_path = out_dir / f"{path.stem}_dub_synced.srt"
         if dub_report_path.exists():
             subtitle_path = _sync_subtitle_to_dubbing_plan(
-                subtitle_path, dub_report_path, out_dir / f"{path.stem}_dub_synced.srt", config, args
+                subtitle_path, dub_report_path, synced_srt_path, config, args
             )
+        if not no_synthesize and Path(subtitle_path).suffix.lower() == ".json":
+            direct_srt = Path(dub_audio_path).with_suffix(".srt")
+            if direct_srt.exists():
+                subtitle_path = str(direct_srt)
+            else:
+                subtitle_path = _export_json_subtitle_for_synthesize(
+                    subtitle_path, synced_srt_path, config, args
+                )
         current_step += 1
 
     # Step 4: Synthesize
@@ -341,6 +360,26 @@ def _resolve_final_output_path(
     return str(out_dir / f"{input_path.stem}_captioned{suffix}")
 
 
+def _export_json_subtitle_for_synthesize(
+    subtitle_path: str,
+    srt_out_path: Path,
+    config: dict,
+    args: Namespace,
+) -> str:
+    """Convert an intermediate JSON subtitle to visual SRT for video synthesis."""
+    from videocaptioner.cli.validators import resolve_layout
+    from videocaptioner.core.asr.asr_data import ASRData
+    from videocaptioner.core.entities import SubtitleLayoutEnum
+
+    asr_data = ASRData.from_subtitle_file(subtitle_path)
+    asr_data.remove_punctuation()
+    has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+    layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
+    layout = resolve_layout(layout_str) if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+    asr_data.save(str(srt_out_path), layout=layout)
+    return str(srt_out_path)
+
+
 def _sync_subtitle_to_dubbing_plan(
     subtitle_path: str,
     dub_report_path: Path,
@@ -351,6 +390,7 @@ def _sync_subtitle_to_dubbing_plan(
     """Update subtitle timestamps to match actual dubbed speech placement."""
     import json
 
+    from videocaptioner.cli.validators import resolve_layout
     from videocaptioner.core.asr.asr_data import ASRData
     from videocaptioner.core.entities import SubtitleLayoutEnum
 
@@ -362,9 +402,12 @@ def _sync_subtitle_to_dubbing_plan(
 
         direct_srt = dub_report_path.with_suffix("").with_suffix(".srt")
         asr_data = ASRData.from_subtitle_file(subtitle_path)
+        is_json_sub = Path(subtitle_path).suffix.lower() == ".json"
+        layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
         has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+        is_monolingual_output = (not has_second) or (is_json_sub and layout_str == "target-only")
         # Prefer DubbingPipeline's post-WordBoundary display-split SRT for monolingual subtitles
-        if not has_second and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
+        if is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
             return str(direct_srt)
 
         if len(asr_data.segments) == len(rep_segs):
@@ -374,8 +417,12 @@ def _sync_subtitle_to_dubbing_plan(
                 if e_ms > s_ms:
                     seg.start_time = s_ms
                     seg.end_time = e_ms
-            # ASRData.from_srt already stored line 1 in seg.text and line 2 in seg.translated_text
-            layout = SubtitleLayoutEnum.ORIGINAL_ON_TOP if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+            if is_json_sub:
+                asr_data.remove_punctuation()
+                layout = resolve_layout(layout_str) if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+            else:
+                # ASRData.from_srt already stored line 1 in seg.text and line 2 in seg.translated_text
+                layout = SubtitleLayoutEnum.ORIGINAL_ON_TOP if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
             asr_data.save(str(synced_out_path), layout=layout)
             return str(synced_out_path)
 

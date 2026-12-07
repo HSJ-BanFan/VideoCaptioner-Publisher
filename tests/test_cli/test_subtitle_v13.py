@@ -47,6 +47,7 @@ def _make_subtitle_args(input_path: Path, output_path: Path, **extra) -> Namespa
         "no_optimize": False,
         "no_translate": False,
         "no_split": False,
+        "sentence_first": False,
         "legacy_split": False,
         "display_split": False,
         "display_max_cjk": None,
@@ -80,22 +81,55 @@ def _fake_translated_asr(text: str = "Hello world.", translated: str = "你好�
     return ASRData([ASRDataSeg(text=text, start_time=0, end_time=1000, translated_text=translated)])
 
 
-def test_subtitle_v13_default_sentence_first_orchestration(tmp_path, monkeypatch):
+def test_subtitle_v131_default_quality_first_orchestration(tmp_path, monkeypatch):
+    """V1.3.1 default: SubtitleSplitter(26/20) -> soft context scan -> SubtitleOptimizer -> Translate."""
     srt = tmp_path / "talk.srt"
     out = tmp_path / "talk_zh.srt"
     _make_word_srt(srt)
 
-    grouped_asr = ASRData([ASRDataSeg(text="Hello world.", start_time=0, end_time=900)])
-    mock_group = MagicMock(return_value=grouped_asr)
-    mock_legacy_splitter = MagicMock()
-    mock_optimizer = MagicMock()
+    call_order: list[str] = []
+    split_asr = ASRData([ASRDataSeg(text="Hello world.", start_time=0, end_time=900)])
+    optimized_asr = ASRData([ASRDataSeg(text="Hello, world.", start_time=0, end_time=900)])
+
+    mock_group = MagicMock()
     mock_display_split = MagicMock(side_effect=lambda data, **kw: data)
 
+    mock_splitter_inst = MagicMock()
+
+    def _do_split(data):
+        call_order.append("split")
+        return split_asr
+
+    mock_splitter_inst.split_subtitle.side_effect = _do_split
+    mock_splitter_cls = MagicMock(return_value=mock_splitter_inst)
+
     fake_bundle = MagicMock(name="context_bundle")
-    mock_scan = MagicMock(return_value=fake_bundle)
+
+    def _do_scan(*args, **kwargs):
+        call_order.append("scan")
+        return fake_bundle
+
+    mock_scan = MagicMock(side_effect=_do_scan)
+    mock_build_ref = MagicMock(return_value="Video topic: Demo\nReference terms:\n- Wayfinder")
+
+    mock_optimizer_inst = MagicMock()
+
+    def _do_optimize(data):
+        call_order.append("optimize")
+        return optimized_asr
+
+    mock_optimizer_inst.optimize_subtitle.side_effect = _do_optimize
+    mock_optimizer_cls = MagicMock(return_value=mock_optimizer_inst)
 
     mock_translator = MagicMock()
-    mock_translator.translate_subtitle.return_value = _fake_translated_asr()
+    seen_source_before_translate: list[str] = []
+
+    def _do_translate(data):
+        call_order.append("translate")
+        seen_source_before_translate.extend(seg.text for seg in data.segments)
+        return _fake_translated_asr(text="Hello, world.", translated="你好，世界。")
+
+    mock_translator.translate_subtitle.side_effect = _do_translate
     mock_create_translator = MagicMock(return_value=mock_translator)
 
     monkeypatch.setattr("videocaptioner.core.split.sentence_grouper.group_words_to_sentences", mock_group)
@@ -103,41 +137,145 @@ def test_subtitle_v13_default_sentence_first_orchestration(tmp_path, monkeypatch
         "videocaptioner.core.split.sentence_grouper.split_translated_sentences_for_display",
         mock_display_split,
     )
-    monkeypatch.setattr("videocaptioner.core.split.split.SubtitleSplitter", mock_legacy_splitter)
-    monkeypatch.setattr("videocaptioner.core.optimize.optimize.SubtitleOptimizer", mock_optimizer)
+    monkeypatch.setattr("videocaptioner.core.split.split.SubtitleSplitter", mock_splitter_cls)
+    monkeypatch.setattr("videocaptioner.core.optimize.optimize.SubtitleOptimizer", mock_optimizer_cls)
     monkeypatch.setattr("videocaptioner.core.translate.glossary.scan_video_context", mock_scan)
+    monkeypatch.setattr(
+        "videocaptioner.core.translate.glossary.build_optimizer_reference_block",
+        mock_build_ref,
+    )
     monkeypatch.setattr(
         "videocaptioner.core.translate.factory.TranslatorFactory.create_translator",
         mock_create_translator,
     )
 
-    ret = subtitle_cmd.run(_make_subtitle_args(srt, out), _make_llm_config())
+    ret = subtitle_cmd.run(
+        _make_subtitle_args(srt, out, prompt="Keep casual tone."),
+        _make_llm_config(),
+    )
 
     assert ret == EXIT.SUCCESS
     assert out.exists()
+    assert call_order == ["split", "scan", "optimize", "translate"]
 
-    mock_group.assert_called_once()
-    assert mock_group.call_args.kwargs["max_words_en"] == 28
-    assert mock_group.call_args.kwargs["max_chars_cjk"] == 42
-    assert mock_group.call_args.kwargs["max_duration_ms"] == 10000
-    assert mock_group.call_args.kwargs["llm_model"] == "test-model"
+    # Stage 1: SubtitleSplitter with 26/20 phrase budgets (not sentence_first)
+    mock_group.assert_not_called()
+    mock_splitter_cls.assert_called_once()
+    assert mock_splitter_cls.call_args.kwargs["max_word_count_cjk"] == 26
+    assert mock_splitter_cls.call_args.kwargs["max_word_count_english"] == 20
 
-    mock_legacy_splitter.assert_not_called()
-    mock_optimizer.assert_not_called()
-    mock_display_split.assert_not_called()
-
+    # Stage 2: soft context scan runs before SubtitleOptimizer
     mock_scan.assert_called_once()
     assert mock_scan.call_args.kwargs["cache_output_path"] == out.with_suffix(".context.json")
     assert mock_scan.call_args.kwargs["chapter_minutes"] == 15
 
+    # Stage 3: SubtitleOptimizer receives combined custom_prompt + soft reference block,
+    # and does NOT strip punctuation before Stage 4 translation
+    mock_build_ref.assert_called_once_with(fake_bundle)
+    mock_optimizer_cls.assert_called_once()
+    opt_prompt = mock_optimizer_cls.call_args.kwargs["custom_prompt"]
+    assert "Keep casual tone." in opt_prompt
+    assert "Reference terms:" in opt_prompt
+    assert seen_source_before_translate == ["Hello, world."]
+
+    # Stage 4: Translator receives echo/repair/context and NO speed_trim_* kwargs
     mock_create_translator.assert_called_once()
     t_kwargs = mock_create_translator.call_args.kwargs
     assert t_kwargs["echo_anchoring"] is True
     assert t_kwargs["enable_targeted_repair"] is True
     assert t_kwargs["context_bundle"] is fake_bundle
     assert t_kwargs["max_repair_ratio"] == 0.05
-    assert t_kwargs["speed_trim_threshold"] == 1.7
-    assert t_kwargs["speed_trim_min_slot_ms"] == 2500
+    assert "speed_trim_threshold" not in t_kwargs
+    assert "speed_trim_min_slot_ms" not in t_kwargs
+
+    # Stage 5: display split off by default; visual .srt strips trailing period
+    mock_display_split.assert_not_called()
+    srt_text = out.read_text(encoding="utf-8")
+    assert "你好，世界" in srt_text
+    assert "你好，世界。" not in srt_text
+
+
+def test_subtitle_opt_in_sentence_first_uses_sentence_grouper(tmp_path, monkeypatch):
+    srt = tmp_path / "talk.srt"
+    out = tmp_path / "talk_zh.srt"
+    _make_word_srt(srt)
+
+    grouped_asr = ASRData([ASRDataSeg(text="Hello world.", start_time=0, end_time=900)])
+    mock_group = MagicMock(return_value=grouped_asr)
+    mock_splitter_cls = MagicMock()
+    mock_translator = MagicMock()
+    mock_translator.translate_subtitle.return_value = _fake_translated_asr()
+
+    monkeypatch.setattr("videocaptioner.core.split.sentence_grouper.group_words_to_sentences", mock_group)
+    monkeypatch.setattr("videocaptioner.core.split.split.SubtitleSplitter", mock_splitter_cls)
+    monkeypatch.setattr("videocaptioner.core.translate.glossary.scan_video_context", MagicMock(return_value=None))
+    monkeypatch.setattr(
+        "videocaptioner.core.translate.factory.TranslatorFactory.create_translator",
+        MagicMock(return_value=mock_translator),
+    )
+
+    ret = subtitle_cmd.run(
+        _make_subtitle_args(srt, out, sentence_first=True, no_optimize=True),
+        _make_llm_config(),
+    )
+
+    assert ret == EXIT.SUCCESS
+    mock_group.assert_called_once()
+    assert mock_group.call_args.kwargs["max_words_en"] == 28
+    assert mock_group.call_args.kwargs["max_chars_cjk"] == 42
+    assert mock_group.call_args.kwargs["max_duration_ms"] == 10000
+    assert mock_group.call_args.kwargs["llm_model"] == "test-model"
+    mock_splitter_cls.assert_not_called()
+
+
+def test_subtitle_json_preserves_spoken_punctuation_while_srt_strips_it(tmp_path, monkeypatch):
+    srt = tmp_path / "talk.srt"
+    out_json = tmp_path / "talk_zh.json"
+    out_srt = tmp_path / "talk_zh.srt"
+    _make_word_srt(srt)
+
+    def _run_to(target_out: Path) -> int:
+        mock_splitter_inst = MagicMock()
+        mock_splitter_inst.split_subtitle.side_effect = lambda data: ASRData(
+            [ASRDataSeg(text="This feels wrong.", start_time=0, end_time=1000)]
+        )
+        mock_translator = MagicMock()
+        mock_translator.translate_subtitle.return_value = ASRData(
+            [
+                ASRDataSeg(
+                    text="This feels wrong.",
+                    start_time=0,
+                    end_time=1000,
+                    translated_text="这感觉不太对。",
+                )
+            ]
+        )
+        monkeypatch.setattr(
+            "videocaptioner.core.split.split.SubtitleSplitter",
+            MagicMock(return_value=mock_splitter_inst),
+        )
+        monkeypatch.setattr(
+            "videocaptioner.core.translate.glossary.scan_video_context",
+            MagicMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            "videocaptioner.core.translate.factory.TranslatorFactory.create_translator",
+            MagicMock(return_value=mock_translator),
+        )
+        return subtitle_cmd.run(
+            _make_subtitle_args(srt, target_out, no_optimize=True),
+            _make_llm_config(),
+        )
+
+    assert _run_to(out_json) == EXIT.SUCCESS
+    json_payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert json_payload["1"]["original_subtitle"] == "This feels wrong."
+    assert json_payload["1"]["translated_subtitle"] == "这感觉不太对。"
+
+    assert _run_to(out_srt) == EXIT.SUCCESS
+    srt_text = out_srt.read_text(encoding="utf-8")
+    assert "这感觉不太对" in srt_text
+    assert "这感觉不太对。" not in srt_text
 
 
 def test_subtitle_context_file_skips_scan_and_merges_base_glossary(tmp_path, monkeypatch):
@@ -160,8 +298,8 @@ def test_subtitle_context_file_skips_scan_and_merges_base_glossary(tmp_path, mon
     mock_create_translator = MagicMock(return_value=mock_translator)
 
     monkeypatch.setattr(
-        "videocaptioner.core.split.sentence_grouper.group_words_to_sentences",
-        lambda data, **kw: data,
+        "videocaptioner.core.split.split.SubtitleSplitter",
+        MagicMock(return_value=MagicMock(split_subtitle=MagicMock(side_effect=lambda data: data))),
     )
     monkeypatch.setattr("videocaptioner.core.translate.glossary.load_glossary_file", mock_load_glossary)
     monkeypatch.setattr("videocaptioner.core.translate.glossary.load_context_file", mock_load_context)
@@ -172,7 +310,7 @@ def test_subtitle_context_file_skips_scan_and_merges_base_glossary(tmp_path, mon
     )
 
     ret = subtitle_cmd.run(
-        _make_subtitle_args(srt, out, context_file=str(ctx_file), glossary=str(glossary_file)),
+        _make_subtitle_args(srt, out, context_file=str(ctx_file), glossary=str(glossary_file), no_optimize=True),
         _make_llm_config(),
     )
 
@@ -197,8 +335,8 @@ def test_subtitle_no_auto_glossary_uses_base_glossary_only(tmp_path, monkeypatch
     mock_create_translator = MagicMock(return_value=mock_translator)
 
     monkeypatch.setattr(
-        "videocaptioner.core.split.sentence_grouper.group_words_to_sentences",
-        lambda data, **kw: data,
+        "videocaptioner.core.split.split.SubtitleSplitter",
+        MagicMock(return_value=MagicMock(split_subtitle=MagicMock(side_effect=lambda data: data))),
     )
     monkeypatch.setattr(
         "videocaptioner.core.translate.glossary.load_glossary_file",
@@ -211,7 +349,7 @@ def test_subtitle_no_auto_glossary_uses_base_glossary_only(tmp_path, monkeypatch
     )
 
     ret = subtitle_cmd.run(
-        _make_subtitle_args(srt, out, glossary=str(glossary_file), no_auto_glossary=True),
+        _make_subtitle_args(srt, out, glossary=str(glossary_file), no_auto_glossary=True, no_optimize=True),
         _make_llm_config(),
     )
 
@@ -235,10 +373,6 @@ def test_subtitle_auto_detects_sibling_info_json(tmp_path, monkeypatch):
     mock_translator = MagicMock()
     mock_translator.translate_subtitle.return_value = _fake_translated_asr()
 
-    monkeypatch.setattr(
-        "videocaptioner.core.split.sentence_grouper.group_words_to_sentences",
-        lambda data, **kw: data,
-    )
     monkeypatch.setattr("videocaptioner.core.translate.glossary.load_metadata_file", mock_load_meta)
     monkeypatch.setattr("videocaptioner.core.translate.glossary.scan_video_context", mock_scan)
     monkeypatch.setattr(
@@ -246,7 +380,7 @@ def test_subtitle_auto_detects_sibling_info_json(tmp_path, monkeypatch):
         MagicMock(return_value=mock_translator),
     )
 
-    ret = subtitle_cmd.run(_make_subtitle_args(vtt, out), _make_llm_config())
+    ret = subtitle_cmd.run(_make_subtitle_args(vtt, out, no_optimize=True), _make_llm_config())
 
     assert ret == EXIT.SUCCESS
     mock_load_meta.assert_called_once_with(info_json)
@@ -273,8 +407,8 @@ def test_subtitle_display_split_invokes_display_splitter(tmp_path, monkeypatch):
     mock_translator.translate_subtitle.return_value = translated
 
     monkeypatch.setattr(
-        "videocaptioner.core.split.sentence_grouper.group_words_to_sentences",
-        lambda data, **kw: data,
+        "videocaptioner.core.split.split.SubtitleSplitter",
+        MagicMock(return_value=MagicMock(split_subtitle=MagicMock(side_effect=lambda data: data))),
     )
     monkeypatch.setattr(
         "videocaptioner.core.split.sentence_grouper.split_translated_sentences_for_display",
@@ -287,7 +421,7 @@ def test_subtitle_display_split_invokes_display_splitter(tmp_path, monkeypatch):
     )
 
     ret = subtitle_cmd.run(
-        _make_subtitle_args(srt, out, display_split=True, display_max_cjk=15),
+        _make_subtitle_args(srt, out, display_split=True, display_max_cjk=15, no_optimize=True),
         _make_llm_config(),
     )
 
@@ -322,7 +456,7 @@ def test_subtitle_legacy_split_falls_back_to_subtitle_splitter(tmp_path, monkeyp
     )
 
     ret = subtitle_cmd.run(
-        _make_subtitle_args(srt, out, legacy_split=True, display_split=True),
+        _make_subtitle_args(srt, out, sentence_first=True, legacy_split=True, no_optimize=True),
         _make_llm_config(),
     )
 
@@ -369,7 +503,20 @@ def test_process_do_dub_forces_display_split_false_and_autodetects_info_json(tmp
     def fake_subtitle(sub_args, sub_cfg):
         captured["sub_args"] = sub_args
         captured["sub_cfg"] = sub_cfg
-        Path(sub_args.output).write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        Path(sub_args.output).write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "start_time": 0,
+                        "end_time": 1000,
+                        "original_subtitle": "Hello world.",
+                        "translated_subtitle": "你好世界。",
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         return EXIT.SUCCESS
 
     def fake_dub(dub_args, cfg):
@@ -451,6 +598,11 @@ def test_process_do_dub_forces_display_split_false_and_autodetects_info_json(tmp
     assert captured["tr_args"].word_timestamps is True
     assert captured["sub_args"].display_split is False
     assert captured["sub_cfg"]["subtitle"]["display_split"] is False
+    assert captured["sub_args"].format == "json"
+    assert captured["sub_cfg"]["output"]["format"] == "json"
+    assert captured["sub_args"].output.endswith("demo_processed.json")
+    assert captured["dub_args"].subtitle == captured["sub_args"].output
+    assert captured["dub_args"].text_track == "target"
     assert captured["sub_args"].metadata_file == str(info_json)
     assert captured["sub_cfg"]["translate"]["metadata_file"] == str(info_json)
     assert captured["sub_args"].glossary == str(tmp_path / "g.csv")
@@ -475,7 +627,20 @@ def test_process_without_dub_keeps_display_split_enabled(tmp_path, monkeypatch):
     def fake_subtitle(sub_args, sub_cfg):
         captured["sub_args"] = sub_args
         captured["sub_cfg"] = sub_cfg
-        Path(sub_args.output).write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        Path(sub_args.output).write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "start_time": 0,
+                        "end_time": 1000,
+                        "original_subtitle": "Hello world.",
+                        "translated_subtitle": "你好世界。",
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         return EXIT.SUCCESS
 
     monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
@@ -541,6 +706,61 @@ def test_sync_subtitle_to_dubbing_plan_prefers_post_wordboundary_srt_for_monolin
     assert synced == str(direct_srt)
 
 
+def test_sync_subtitle_to_dubbing_plan_handles_json_monolingual_and_bilingual(tmp_path):
+    sub_json = tmp_path / "demo_processed.json"
+    sub_json.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "start_time": 0,
+                    "end_time": 4000,
+                    "original_subtitle": "This feels wrong.",
+                    "translated_subtitle": "这感觉不太对。",
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    direct_srt = tmp_path / "demo_dubbed.srt"
+    direct_srt.write_text("1\n00:00:00,100 --> 00:00:03,800\n这感觉不太对\n", encoding="utf-8")
+    dub_report = tmp_path / "demo_dubbed.dubbing.json"
+    dub_report.write_text(
+        json.dumps(
+            {
+                "display_cue_count": 1,
+                "segments": [{"dubbed_start_ms": 100, "dubbed_end_ms": 3800}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Monolingual target-only layout prefers DubbingPipeline's post-WordBoundary SRT
+    mono_synced = process_cmd._sync_subtitle_to_dubbing_plan(
+        str(sub_json),
+        dub_report,
+        tmp_path / "demo_dub_synced_mono.srt",
+        build_config(),
+        Namespace(layout="target-only"),
+    )
+    assert mono_synced == str(direct_srt)
+
+    # Bilingual target-above layout writes synced visual SRT with Chinese on top & stripped trailing 。
+    bi_out = tmp_path / "demo_dub_synced_bi.srt"
+    bi_synced = process_cmd._sync_subtitle_to_dubbing_plan(
+        str(sub_json),
+        dub_report,
+        bi_out,
+        build_config(),
+        Namespace(layout="target-above"),
+    )
+    assert bi_synced == str(bi_out)
+    lines = [line.strip() for line in bi_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert lines[1] == "00:00:00,100 --> 00:00:03,800"
+    assert lines[2] == "这感觉不太对"
+    assert lines[3] == "This feels wrong."
+
+
 def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"fake-video")
@@ -548,7 +768,12 @@ def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):
     monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda cfg, no_synthesize=False: True)
     monkeypatch.setattr("videocaptioner.cli.validators.validate_dubbing", lambda cfg, **kw: True)
 
-    def _run_case(*, optimize: bool = False, target_language: str | None = None):
+    def _run_case(
+        *,
+        optimize: bool = False,
+        no_optimize: bool = False,
+        target_language: str | None = None,
+    ):
         seen: dict = {"subtitle_called": False}
 
         def fake_transcribe(tr_args, cfg):
@@ -571,7 +796,7 @@ def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):
             quiet=True,
             config=None,
             optimize=optimize,
-            no_optimize=False,
+            no_optimize=no_optimize,
             no_translate=False,
             no_split=False,
             no_synthesize=True,
@@ -584,20 +809,20 @@ def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):
         assert ret == EXIT.SUCCESS
         return seen
 
-    # Default V1.3 process (optimize=False, translate=False): Step 2 skipped -> word_timestamps MUST be False
-    default_res = _run_case(optimize=False, target_language=None)
-    assert default_res["subtitle_called"] is False
-    assert default_res["word_timestamps"] is False
+    # Step 2 skipped (--no-optimize, no translate): word_timestamps MUST be False
+    skipped_res = _run_case(no_optimize=True, target_language=None)
+    assert skipped_res["subtitle_called"] is False
+    assert skipped_res["word_timestamps"] is False
 
-    # Translation enabled (--to zh-Hans): Step 2 runs -> word_timestamps MUST be True
-    translate_res = _run_case(optimize=False, target_language="zh-Hans")
+    # Default V1.3.1 process (optimize=True by default): Step 2 runs -> word_timestamps MUST be True
+    default_res = _run_case(optimize=False, no_optimize=False, target_language=None)
+    assert default_res["subtitle_called"] is True
+    assert default_res["word_timestamps"] is True
+
+    # Translation enabled (--no-optimize --to zh-Hans): Step 2 runs -> word_timestamps MUST be True
+    translate_res = _run_case(no_optimize=True, target_language="zh-Hans")
     assert translate_res["subtitle_called"] is True
     assert translate_res["word_timestamps"] is True
-
-    # Optimize enabled (--optimize): Step 2 runs -> word_timestamps MUST be True
-    optimize_res = _run_case(optimize=True, target_language=None)
-    assert optimize_res["subtitle_called"] is True
-    assert optimize_res["word_timestamps"] is True
 
 
 def test_process_subtitle_only_delivers_explicit_output_when_step2_skipped(tmp_path, monkeypatch):

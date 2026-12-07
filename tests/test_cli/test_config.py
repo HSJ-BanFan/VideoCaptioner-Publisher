@@ -26,8 +26,10 @@ def test_default_dubbing_uses_keyless_edge_tts():
 
 def test_v13_subtitle_and_translate_defaults():
     sub = DEFAULTS["subtitle"]
-    assert sub["optimize"] is False
-    assert sub["sentence_first"] is True
+    assert sub["optimize"] is True
+    assert sub["sentence_first"] is False
+    assert sub["max_word_count_cjk"] == 26
+    assert sub["max_word_count_english"] == 20
     assert sub["display_split"] is False
     assert sub["display_max_cjk"] == 24
     assert sub["max_sentence_words_english"] == 28
@@ -43,8 +45,8 @@ def test_v13_subtitle_and_translate_defaults():
     assert tr["echo_anchoring"] is True
     assert tr["targeted_repair"] is True
     assert tr["max_repair_ratio"] == 0.05
-    assert tr["speed_trim_threshold"] == 1.7
-    assert tr["speed_trim_min_slot_ms"] == 2500
+    assert "speed_trim_threshold" not in tr
+    assert "speed_trim_min_slot_ms" not in tr
 
 
 class TestDeepMerge:

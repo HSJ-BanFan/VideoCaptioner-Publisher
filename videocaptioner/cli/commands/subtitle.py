@@ -70,7 +70,7 @@ def run(args: Namespace, config: dict) -> int:
     if err is not None:
         return err
 
-    need_optimize = bool(get(config, "subtitle.optimize", False))
+    need_optimize = bool(get(config, "subtitle.optimize", True))
     if getattr(args, "optimize", False):
         need_optimize = True
     if getattr(args, "no_optimize", False):
@@ -81,7 +81,9 @@ def run(args: Namespace, config: dict) -> int:
     if getattr(args, "no_split", False):
         need_split = False
 
-    sentence_first = bool(get(config, "subtitle.sentence_first", True))
+    sentence_first = bool(get(config, "subtitle.sentence_first", False))
+    if getattr(args, "sentence_first", False):
+        sentence_first = True
     if getattr(args, "legacy_split", False):
         sentence_first = False
 
@@ -143,11 +145,12 @@ def run(args: Namespace, config: dict) -> int:
         if arg_max_repair_ratio is not None
         else get(config, "translate.max_repair_ratio", 0.05)
     )
-    speed_trim_threshold = float(get(config, "translate.speed_trim_threshold", 1.7))
-    speed_trim_min_slot_ms = int(get(config, "translate.speed_trim_min_slot_ms", 2500))
 
-    # Validate explicit V1.3 context/glossary/metadata file paths early
-    if need_translate and translator_service == "llm":
+    # Validate AFTER resolving the actual need_translate / need_optimize state
+    needs_llm = need_optimize or (need_translate and translator_service == "llm")
+
+    # Validate explicit V1.3 context/glossary/metadata file paths early (before LLM dispatch)
+    if needs_llm:
         if glossary_file and not Path(glossary_file).exists():
             output.error(f"Glossary file not found: {glossary_file}")
             return EXIT.FILE_NOT_FOUND
@@ -158,8 +161,6 @@ def run(args: Namespace, config: dict) -> int:
             output.error(f"Metadata file not found: {metadata_file}")
             return EXIT.FILE_NOT_FOUND
 
-    # Validate AFTER resolving the actual need_translate / need_optimize state
-    needs_llm = need_optimize or (need_translate and translator_service == "llm")
     if needs_llm:
         from videocaptioner.cli.validators import validate_llm
         if not validate_llm(config):
@@ -178,8 +179,8 @@ def run(args: Namespace, config: dict) -> int:
 
     thread_num = int(get(config, "subtitle.thread_num", 4))
     batch_size = int(get(config, "subtitle.batch_size", 20))
-    max_cjk = int(get(config, "subtitle.max_word_count_cjk", 18))
-    max_english = int(get(config, "subtitle.max_word_count_english", 12))
+    max_cjk = int(get(config, "subtitle.max_word_count_cjk", 26))
+    max_english = int(get(config, "subtitle.max_word_count_english", 20))
 
     # Validate numeric ranges
     if thread_num < 1:
@@ -236,6 +237,7 @@ def run(args: Namespace, config: dict) -> int:
     err = validate_output_format(Path(output_path))
     if err is not None:
         return err
+    is_json_output = Path(output_path).suffix.lower() == ".json"
 
     # Setup LLM environment
     llm_api_key = get(config, "llm.api_key", "")
@@ -283,8 +285,9 @@ def run(args: Namespace, config: dict) -> int:
             progress.update(pct)
 
     try:
-        # Stage 1: Sentence grouping (V1.3 default for translation) or legacy split
-        if need_split and sentence_first and need_translate:
+        # Stage 1: Split — default uses SubtitleSplitter (26/20 natural semantic phrases);
+        # opt-in --sentence-first uses group_words_to_sentences.
+        if need_split and sentence_first:
             if progress:
                 progress.update(5, "Grouping sentences...")
             from videocaptioner.core.split.sentence_grouper import (
@@ -311,24 +314,9 @@ def run(args: Namespace, config: dict) -> int:
             asr_data = splitter.split_subtitle(asr_data)
             _total_count = max(len(asr_data.segments), 1)
 
-        # Stage 2: Optional LLM subtitle optimization (off by default in V1.3)
-        if need_optimize:
-            if progress:
-                progress.update(20, "Optimizing subtitles...")
-            from videocaptioner.core.optimize.optimize import SubtitleOptimizer
-            optimizer = SubtitleOptimizer(
-                thread_num=thread_num,
-                batch_num=batch_size,
-                model=llm_model,
-                custom_prompt=custom_prompt,
-                update_callback=callback,
-            )
-            asr_data = optimizer.optimize_subtitle(asr_data)
-            asr_data.remove_punctuation()
-
-        # Stage 3: Context & two-layer glossary resolution (LLM translation only)
+        # Stage 2: Soft Context & Glossary Scan (BEFORE SubtitleOptimizer so ASR polish gets context)
         context_bundle = None
-        if need_translate and target_language is not None and translator_service == "llm":
+        if needs_llm:
             from videocaptioner.core.translate.glossary import (
                 VideoContextBundle,
                 load_context_file,
@@ -341,7 +329,7 @@ def run(args: Namespace, config: dict) -> int:
 
             if context_file:
                 if progress:
-                    progress.update(35, "Loading video context...")
+                    progress.update(20, "Loading video context...")
                 context_bundle = load_context_file(
                     Path(context_file),
                     base_glossary=base_glossary or None,
@@ -361,12 +349,20 @@ def run(args: Namespace, config: dict) -> int:
                                     f"Failed to load auto-detected metadata {auto_info_path}: {meta_exc}"
                                 )
 
+                scan_target_language = target_language
+                if scan_target_language is None:
+                    from videocaptioner.core.translate.types import TargetLanguage
+                    scan_target_language = (
+                        _resolve_target_language(target_lang_code)
+                        or TargetLanguage.SIMPLIFIED_CHINESE
+                    )
+
                 if progress:
-                    progress.update(35, "Scanning video context & glossary...")
+                    progress.update(20, "Scanning video context & glossary...")
                 context_bundle = scan_video_context(
                     asr_data,
                     model=llm_model,
-                    target_language=target_language,
+                    target_language=scan_target_language,
                     base_glossary=base_glossary or None,
                     metadata=video_metadata,
                     chapter_minutes=chapter_minutes,
@@ -376,7 +372,38 @@ def run(args: Namespace, config: dict) -> int:
             elif base_glossary:
                 context_bundle = VideoContextBundle(glossary=base_glossary)
 
-        # Stage 4: Translate (sentence-first + echo anchoring + targeted repair)
+        # Stage 3: LLM subtitle optimization (enabled by default in V1.3.1)
+        if need_optimize:
+            if progress:
+                progress.update(35, "Optimizing subtitles...")
+            from videocaptioner.core.optimize.optimize import SubtitleOptimizer
+
+            optimizer_prompt = custom_prompt
+            if context_bundle is not None:
+                from videocaptioner.core.translate.glossary import (
+                    build_optimizer_reference_block,
+                )
+                ref_block = build_optimizer_reference_block(context_bundle)
+                if ref_block:
+                    optimizer_prompt = (
+                        f"{custom_prompt.strip()}\n\n{ref_block}"
+                        if custom_prompt.strip()
+                        else ref_block
+                    )
+
+            optimizer = SubtitleOptimizer(
+                thread_num=thread_num,
+                batch_num=batch_size,
+                model=llm_model,
+                custom_prompt=optimizer_prompt,
+                update_callback=callback,
+            )
+            asr_data = optimizer.optimize_subtitle(asr_data)
+            # Preserve source punctuation before translation and in .json outputs
+            if not need_translate and not is_json_output:
+                asr_data.remove_punctuation()
+
+        # Stage 4: Translate (echo anchoring + targeted structural repair + soft context)
         if need_translate and target_language is not None:
             if progress:
                 progress.update(60, f"Translating to {target_lang_code}...")
@@ -397,15 +424,14 @@ def run(args: Namespace, config: dict) -> int:
                 update_callback=callback,
                 echo_anchoring=echo_anchoring if is_llm_translator else False,
                 enable_targeted_repair=targeted_repair if is_llm_translator else False,
-                context_bundle=context_bundle,
+                context_bundle=context_bundle if is_llm_translator else None,
                 max_repair_ratio=max_repair_ratio,
-                speed_trim_threshold=speed_trim_threshold,
-                speed_trim_min_slot_ms=speed_trim_min_slot_ms,
             )
             asr_data = translator.translate_subtitle(asr_data)
 
-        # Stage 5: Optional post-translation display split (off by default so dubbing gets intact sentences)
-        if display_split and sentence_first and need_translate:
+        # Stage 5: Optional post-translation display split & punctuation handling
+        # (.json preserves full spoken punctuation 。？！ + original_subtitle for downstream dub)
+        if display_split and need_translate:
             if progress:
                 progress.update(90, "Splitting subtitles for display...")
             from videocaptioner.core.split.sentence_grouper import (
@@ -416,7 +442,7 @@ def run(args: Namespace, config: dict) -> int:
                 max_display_cjk=display_max_cjk,
             )
 
-        if need_translate:
+        if need_translate and not is_json_output:
             asr_data.remove_punctuation()
 
         # Save output

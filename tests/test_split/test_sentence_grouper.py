@@ -8,6 +8,7 @@ from typing import List
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleProcessData
 from videocaptioner.core.split import sentence_grouper
+from videocaptioner.core.split import split as split_module
 from videocaptioner.core.split.sentence_grouper import (
     MIN_ANCHOR_SIMILARITY,
     _extract_skeleton,
@@ -16,6 +17,12 @@ from videocaptioner.core.split.sentence_grouper import (
     reanchor_breakpoints_to_words,
     split_chinese_clauses_balanced,
     split_translated_sentences_for_display,
+)
+from videocaptioner.core.split.split import (
+    MAX_WORD_COUNT_CJK,
+    MAX_WORD_COUNT_ENGLISH,
+    SubtitleSplitter,
+    _merge_isolated_leading_fillers,
 )
 
 
@@ -675,3 +682,134 @@ class TestDisplayClauseSplitter:
         assert f0.end_time <= f1.start_time
         assert f0.text.strip() != ""
         assert f1.text.strip() != ""
+
+
+class TestSubtitleSplitterDefaultsAndFillerPostPass:
+    """Tests for Route A SubtitleSplitter natural phrase defaults and leading filler post-pass."""
+
+    def test_subtitle_splitter_natural_phrase_defaults(self):
+        assert MAX_WORD_COUNT_CJK == 26
+        assert MAX_WORD_COUNT_ENGLISH == 20
+
+        splitter = SubtitleSplitter(thread_num=1, model="mock-model")
+        try:
+            assert splitter.max_word_count_cjk == 26
+            assert splitter.max_word_count_english == 20
+        finally:
+            splitter.stop()
+
+    def test_merge_isolated_leading_fillers_folds_short_fillers_only(self):
+        segs = [
+            ASRDataSeg("We finished the first pass.", 0, 1500),
+            ASRDataSeg("So,", 1600, 1750),  # 0.15s filler, gap 100ms -> fold
+            ASRDataSeg("let's check the next step.", 1850, 3400),
+            ASRDataSeg("Uh,", 3500, 3700),  # 0.20s filler, gap 50ms -> fold
+            ASRDataSeg("Well,", 3750, 3950),  # chained short filler, gap 50ms -> fold
+            ASRDataSeg("it works cleanly.", 4000, 5200),
+        ]
+        result = _merge_isolated_leading_fillers(segs)
+        assert [s.text for s in result] == [
+            "We finished the first pass.",
+            "So, let's check the next step.",
+            "Uh, Well, it works cleanly.",
+        ]
+        assert result[1].start_time == 1600
+        assert result[1].end_time == 3400
+        assert result[2].start_time == 3500
+        assert result[2].end_time == 5200
+
+    def test_merge_isolated_leading_fillers_preserves_questions_gaps_and_budget(self):
+        # 1-word questions/exclamations must stay independent even at gap=0
+        question_segs = [
+            ASRDataSeg("Why?", 0, 250),
+            ASRDataSeg("Because the UI forces two steps.", 250, 1750),
+            ASRDataSeg("What?", 1800, 2000),
+            ASRDataSeg("It updates live.", 2000, 3000),
+            ASRDataSeg("Stop!", 3050, 3250),
+            ASRDataSeg("Do not merge yet.", 3250, 4200),
+        ]
+        res_q = _merge_isolated_leading_fillers(question_segs)
+        assert [(s.text, s.start_time, s.end_time) for s in res_q] == [
+            ("Why?", 0, 250),
+            ("Because the UI forces two steps.", 250, 1750),
+            ("What?", 1800, 2000),
+            ("It updates live.", 2000, 3000),
+            ("Stop!", 3050, 3250),
+            ("Do not merge yet.", 3250, 4200),
+        ]
+
+        # Large gap (>350ms), long duration (>750ms), and over-budget (> max_words + 3) stay separate
+        gap_segs = [
+            ASRDataSeg("So,", 0, 150),
+            ASRDataSeg("let's pause first.", 600, 2000),  # 450ms gap > 350ms
+        ]
+        assert [s.text for s in _merge_isolated_leading_fillers(gap_segs)] == [
+            "So,",
+            "let's pause first.",
+        ]
+
+        slow_filler = [
+            ASRDataSeg("Well,", 0, 900),  # 900ms > 750ms
+            ASRDataSeg("that took a while.", 950, 2000),
+        ]
+        assert [s.text for s in _merge_isolated_leading_fillers(slow_filler)] == [
+            "Well,",
+            "that took a while.",
+        ]
+
+        long_next = " ".join(f"w{i}" for i in range(23))  # 1 + 23 = 24 > 20 + 3
+        over_budget = [
+            ASRDataSeg("So,", 0, 150),
+            ASRDataSeg(long_next, 200, 5000),
+        ]
+        assert [s.text for s in _merge_isolated_leading_fillers(over_budget)] == [
+            "So,",
+            long_next,
+        ]
+
+    def test_subtitle_splitter_split_subtitle_runs_filler_post_pass(self, monkeypatch):
+        words = _make_word_segs(
+            [
+                "So,",
+                "let's",
+                "check",
+                "the",
+                "pipeline.",
+                "Why?",
+                "Because",
+                "it",
+                "keeps",
+                "boundaries",
+                "clean.",
+            ],
+            start_ms=0,
+            word_dur_ms=150,
+            gap_ms=50,
+            custom_gaps={0: 100, 5: 0},
+        )
+
+        def fake_split_by_llm(text: str, **kwargs):
+            return [
+                "So,",
+                "let's check the pipeline.",
+                "Why?",
+                "Because it keeps boundaries clean.",
+            ]
+
+        monkeypatch.setattr(split_module, "split_by_llm", fake_split_by_llm)
+
+        splitter = SubtitleSplitter(thread_num=1, model="mock-model")
+        try:
+            result = splitter.split_subtitle(ASRData(words))
+        finally:
+            splitter.stop()
+
+        assert [s.text for s in result.segments] == [
+            "So, let's check the pipeline.",
+            "Why?",
+            "Because it keeps boundaries clean.",
+        ]
+        assert result.segments[0].start_time == words[0].start_time
+        assert result.segments[1].start_time == words[5].start_time
+        assert result.segments[1].end_time == words[5].end_time
+
