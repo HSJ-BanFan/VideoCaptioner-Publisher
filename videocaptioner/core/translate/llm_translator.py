@@ -31,7 +31,6 @@ from videocaptioner.core.translate.repair import (
     RepairBudgetTracker,
     parse_json_strict_keys,
     repair_structural_item,
-    run_targeted_repairs,
     validate_echo_batch,
 )
 from videocaptioner.core.translate.types import TargetLanguage
@@ -61,8 +60,6 @@ class LLMTranslator(BaseTranslator):
         enable_targeted_repair: bool = False,
         context_bundle: Optional[VideoContextBundle] = None,
         max_repair_ratio: float = 0.05,
-        speed_trim_threshold: float = 1.7,
-        speed_trim_min_slot_ms: int = 2500,
     ):
         super().__init__(
             thread_num=thread_num,
@@ -78,8 +75,6 @@ class LLMTranslator(BaseTranslator):
         self.enable_targeted_repair = enable_targeted_repair
         self.context_bundle = context_bundle
         self.max_repair_ratio = max_repair_ratio
-        self.speed_trim_threshold = speed_trim_threshold
-        self.speed_trim_min_slot_ms = speed_trim_min_slot_ms
         self._repair_lock = threading.Lock()
         self._structural_repaired_indices: set[int] = set()
         self._repair_budget: Optional[RepairBudgetTracker] = None
@@ -529,50 +524,6 @@ class LLMTranslator(BaseTranslator):
             f"LLM translation validation failed after {batch_steps} attempts; "
             f"unresolved keys {unresolved}{budget_note}: {last_error}"
         )
-
-    def _post_translate_all(
-        self, translated_list: List[SubtitleProcessData]
-    ) -> List[SubtitleProcessData]:
-        """Stage-2 bounded speed-trim condensation after all chunks complete."""
-        if not self.enable_targeted_repair or not translated_list:
-            return translated_list
-
-        with self._repair_lock:
-            already_structural = len(self._structural_repaired_indices)
-            tracker = self._repair_budget
-            if tracker is None:
-                tracker = RepairBudgetTracker(
-                    total_items=len(translated_list),
-                    max_repair_ratio=self.max_repair_ratio,
-                )
-                if already_structural > 0:
-                    tracker.max_unique_repairs = max(
-                        0, tracker.max_unique_repairs - already_structural
-                    )
-                self._repair_budget = tracker
-                self.last_repair_budget = tracker
-
-        repairs = run_targeted_repairs(
-            translated_list,
-            structural_failed_indices=[],
-            already_repaired_structural_count=already_structural,
-            model=self.model,
-            target_language=self.target_language,
-            context_bundle=self.context_bundle,
-            max_repair_ratio=self.max_repair_ratio,
-            speed_trim_threshold=self.speed_trim_threshold,
-            speed_trim_min_slot_ms=self.speed_trim_min_slot_ms,
-            thread_num=max(1, min(self.thread_num, 3)),
-            custom_prompt=self.custom_prompt,
-            budget_tracker=tracker,
-            active_glossary=self._get_active_glossary(),
-        )
-        if repairs:
-            for item in translated_list:
-                repaired_text = repairs.get(item.index)
-                if repaired_text and repaired_text.strip():
-                    item.translated_text = repaired_text
-        return translated_list
 
     def _validate_llm_response(
         self, response_dict: Any, subtitle_dict: Dict[str, str]

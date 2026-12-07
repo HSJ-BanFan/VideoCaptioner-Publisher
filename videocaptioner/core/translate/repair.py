@@ -1,6 +1,5 @@
 """Echo-anchoring batch validation and bounded single-item targeted repair."""
 
-import contextvars
 import difflib
 import json
 import re
@@ -8,7 +7,6 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -245,22 +243,6 @@ def is_likely_untranslated(
     return text_skeleton_similarity(source, translation) >= 0.80
 
 
-def estimate_spoken_speed_ratio(
-    translation: str,
-    slot_ms: int,
-    baseline_cjk_cps: float = 4.3,
-) -> float:
-    """Estimate TTS speech speed ratio against slot_ms without calling TTS."""
-    if slot_ms <= 0 or baseline_cjk_cps <= 0:
-        return 1.0
-    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", translation))
-    latin_words = len(re.findall(r"[A-Za-z]+", translation))
-    digit_groups = len(re.findall(r"\d+", translation))
-    equiv_chars = cjk_count + latin_words * 2.2 + digit_groups * 1.5
-    natural_s = equiv_chars / baseline_cjk_cps
-    return natural_s / (slot_ms / 1000.0)
-
-
 @dataclass
 class EchoValidationResult:
     """Structured outcome of validating an echo-anchored LLM translation batch."""
@@ -278,7 +260,7 @@ class RepairBudgetExceededError(LLMBudgetExceededError):
 
 
 class RepairBudgetTracker:
-    """Thread-safe atomic budget tracker shared across Stage-1 and Stage-2 targeted repairs.
+    """Thread-safe atomic budget tracker for bounded Stage-1 structural repairs.
 
     Tracks three distinct invariants separately:
     - `reserved_ids` / `repaired_ids` capped by `max_unique_repairs`
@@ -717,10 +699,9 @@ def repair_structural_item(
     """Stage-1 single-item targeted repair with ±2 surrounding context (up to 2 attempts)."""
     key = str(item.index)
     base_instructions = (
-        f"You are repairing ONE single subtitle line into natural spoken {target_language.value} "
-        "for technical/educational video narration.\n"
-        "- Preserve all facts, numbers, discounts (e.g. 40% off -> 打六折), negations, comparisons, and code identifiers.\n"
-        "- Keep common English tech terms (AI, Token, PR, Repo, API, CLI) and brand names in English; follow provided terminology.\n"
+        f"You are repairing ONE single subtitle line into natural spoken {target_language.value}.\n"
+        "- Preserve all facts, numbers, percentages, negations, comparisons, names, and tone accurately.\n"
+        "- Treat any provided chapter context or terminology strictly as soft background and consistency references—never sacrifice natural spoken phrasing.\n"
         "- Do NOT translate surrounding reference lines and do NOT include editor notes.\n"
         f'- Output ONLY a valid single-key JSON object: {{"{key}": {{"src": "<verbatim original text>", "tr": "<translation>"}}}}.'
     )
@@ -829,103 +810,6 @@ def _collect_neighbor_context(
     return prev_ctx, next_ctx
 
 
-def _condense_fast_item(
-    item: SubtitleProcessData,
-    *,
-    slot_ms: int,
-    target_chars: int,
-    prev_context: List[Tuple[str, str]],
-    next_context: List[Tuple[str, str]],
-    model: str,
-    target_language: TargetLanguage,
-    context_bundle: Optional[VideoContextBundle],
-    custom_prompt: str = "",
-    budget_tracker: Optional[RepairBudgetTracker] = None,
-    active_glossary: Optional[List[GlossaryEntry]] = None,
-) -> Optional[str]:
-    """Stage-2 single-item faithful condensation for extreme fast-speech long lines (non-fatal)."""
-    key = str(item.index)
-    orig_tr = item.translated_text.strip()
-    base_instructions = (
-        f"You are tightening ONE fast-spoken {target_language.value} dubbing subtitle line so it fits its time slot comfortably.\n"
-        f"- Target length: roughly {target_chars} characters (MUST be strictly shorter than the current {len(orig_tr)}-character translation).\n"
-        "- STRICTLY preserve EVERY key fact, number, discount, negation, comparison, proper noun, and code identifier.\n"
-        "- ONLY remove wordy written filler shells and redundant phrasing; keep it natural spoken speech.\n"
-        "- Do NOT translate surrounding reference lines and do NOT add editor notes.\n"
-        f'- Output ONLY a valid single-key JSON object: {{"{key}": "<condensed spoken translation>"}}.'
-    )
-    sections = _build_context_sections(
-        item,
-        context_bundle,
-        prev_context,
-        next_context,
-        custom_prompt=custom_prompt,
-        active_glossary=active_glossary,
-    )
-    system_prompt = base_instructions + ("\n\n" + "\n\n".join(sections) if sections else "")
-    user_payload = json.dumps(
-        {
-            key: {
-                "source": item.original_text,
-                "current_translation": orig_tr,
-                "slot_seconds": round(slot_ms / 1000.0, 2),
-                "target_chars": target_chars,
-            }
-        },
-        ensure_ascii=False,
-    )
-
-    if budget_tracker is not None and not budget_tracker.can_attempt_http(
-        item.index
-    ):
-        logger.warning(
-            "Repair HTTP attempt budget/deadline exhausted before speed-trim segment %s (keeping original).",
-            key,
-        )
-        return None
-    if budget_tracker is not None:
-        budget_tracker.record_logical_call()
-
-    try:
-        attempt_ctx = (
-            budget_tracker.http_attempt_scope(item.index)
-            if budget_tracker is not None
-            else nullcontext()
-        )
-        with attempt_ctx:
-            response = call_llm(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-                model=model,
-            )
-        raw_content = (response.choices[0].message.content or "").strip()
-        parsed = parse_json_strict_keys(raw_content)
-    except Exception as exc:
-        logger.warning(
-            "Speed-trim condensation failed for segment %s (keeping original): %s",
-            key,
-            exc,
-        )
-        return None
-
-    condensed = _extract_single_repair_translation(
-        parsed,
-        key,
-        item.original_text,
-        target_language,
-        require_echo=False,
-    )
-    if condensed is None:
-        return None
-    if len(condensed) >= len(orig_tr) or len(condensed) < 4:
-        return None
-    if budget_tracker is not None:
-        budget_tracker.mark_repaired(item.index)
-    return condensed
-
-
 def run_targeted_repairs(
     all_items: List[SubtitleProcessData],
     *,
@@ -934,22 +818,15 @@ def run_targeted_repairs(
     target_language: TargetLanguage,
     context_bundle: Optional[VideoContextBundle],
     max_repair_ratio: float = 0.05,
-    speed_trim_threshold: float = 1.7,
-    speed_trim_min_slot_ms: int = 2500,
-    thread_num: int = 3,
     already_repaired_structural_count: int = 0,
     custom_prompt: str = "",
     budget_tracker: Optional[RepairBudgetTracker] = None,
     active_glossary: Optional[List[GlossaryEntry]] = None,
 ) -> Dict[int, str]:
-    """Run two-stage bounded targeted repairs and return `{item.index: repaired_text}`.
+    """Run bounded Stage-1 structural single-item repairs and return `{item.index: repaired_text}`.
 
-    Stage 1: Single-item structural repair for `structural_failed_indices` with ±2 context,
-             atomically reserving slots from the shared `RepairBudgetTracker` so total
-             repaired items across Stage 1 + Stage 2 NEVER exceed `int(len(all_items) * max_repair_ratio)`.
-    Stage 2: Faithful condensation for extreme fast-speech long lines (`slot >= speed_trim_min_slot_ms`,
-             `len(tr) >= 12`, `ratio > speed_trim_threshold`), using only remaining budget slots.
-             Non-fatal on errors.
+    Atomically reserves slots from `RepairBudgetTracker` with ±2 surrounding context so total
+    repaired unique items NEVER exceed `int(len(all_items) * max_repair_ratio)`.
     """
     if not all_items:
         return {}
@@ -976,7 +853,6 @@ def run_targeted_repairs(
 
     repairs: Dict[int, str] = {}
 
-    # Stage 1: structural failure single-item repairs (atomic budget reservation before each call)
     for idx in structural_unique:
         if not tracker.try_reserve_item(idx):
             logger.warning(
@@ -1004,78 +880,5 @@ def run_targeted_repairs(
         )
         if repaired is not None:
             repairs[idx] = repaired
-
-    # Stage 2: bounded fast-speech condensation using remaining shared budget
-    remaining_budget = tracker.remaining_item_budget()
-    if remaining_budget <= 0:
-        return repairs
-
-    candidates: List[Tuple[float, int, int, SubtitleProcessData]] = []
-    for pos, item in enumerate(sorted_items):
-        if item.index in seen_struct or item.index in tracker.reserved_ids:
-            continue
-        tr_text = item.translated_text.strip()
-        if len(tr_text) < 12:
-            continue
-        slot_ms = item.end_time - item.start_time
-        if slot_ms < speed_trim_min_slot_ms:
-            continue
-        ratio = estimate_spoken_speed_ratio(tr_text, slot_ms)
-        if ratio > speed_trim_threshold:
-            candidates.append((ratio, pos, slot_ms, item))
-
-    if not candidates:
-        return repairs
-
-    # Prioritize highest estimated speed ratio first, deterministic tie-break by index
-    candidates.sort(key=lambda entry: (-entry[0], entry[3].index))
-    selected: List[Tuple[float, int, int, SubtitleProcessData]] = []
-    for entry in candidates:
-        if len(selected) >= remaining_budget:
-            break
-        if tracker.try_reserve_item(entry[3].index):
-            selected.append(entry)
-
-    if not selected:
-        return repairs
-
-    def _run_one(entry: Tuple[float, int, int, SubtitleProcessData]) -> Tuple[int, Optional[str]]:
-        _, pos, slot_ms, item = entry
-        target_chars = max(8, int((slot_ms / 1000.0) * 4.3 * 1.35))
-        prev_ctx, next_ctx = _collect_neighbor_context(sorted_items, pos, window=2)
-        trimmed = _condense_fast_item(
-            item,
-            slot_ms=slot_ms,
-            target_chars=target_chars,
-            prev_context=prev_ctx,
-            next_context=next_ctx,
-            model=model,
-            target_language=target_language,
-            context_bundle=context_bundle,
-            custom_prompt=custom_prompt,
-            budget_tracker=tracker,
-            active_glossary=active_glossary,
-        )
-        return item.index, trimmed
-
-    max_workers = max(1, min(thread_num, len(selected)))
-    if max_workers == 1:
-        for entry in selected:
-            idx, trimmed = _run_one(entry)
-            if trimmed is not None:
-                repairs[idx] = trimmed
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(contextvars.copy_context().run, _run_one, entry)
-                for entry in selected
-            ]
-            for fut in as_completed(futures):
-                try:
-                    idx, trimmed = fut.result()
-                    if trimmed is not None:
-                        repairs[idx] = trimmed
-                except Exception as exc:
-                    logger.warning("Unexpected error in speed-trim worker: %s", exc)
 
     return repairs

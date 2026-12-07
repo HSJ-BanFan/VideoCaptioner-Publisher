@@ -37,7 +37,6 @@ from videocaptioner.core.translate.repair import (
     ECHO_SIMILARITY_THRESHOLD,
     DuplicateJSONKeyError,
     RepairBudgetTracker,
-    estimate_spoken_speed_ratio,
     is_likely_untranslated,
     normalize_echo_tokens,
     parse_json_strict_keys,
@@ -68,19 +67,40 @@ def isolated_cache(tmp_path, monkeypatch):
     tr_cache.close()
 
 
-def test_schema_version_and_standard_echo_prompt():
+def test_schema_version_and_standard_echo_prompt_is_domain_agnostic():
     assert TRANSLATE_CACHE_SCHEMA_VERSION == "v3"
-    prompt = get_prompt(
+    base_prompt = get_prompt(
         "translate/standard_echo",
         target_language=TargetLanguage.SIMPLIFIED_CHINESE.value,
-        custom_prompt="保留 Wayfinder",
+        custom_prompt="",
     )
-    assert "40% off" in prompt and "打六折" in prompt
-    assert "Wayfinder" in prompt
-    assert "grill-me" in prompt
-    assert "<chapter_context_readonly>" in prompt
-    assert '"src"' in prompt and '"tr"' in prompt
-    assert "保留 Wayfinder" in prompt
+    assert "<chapter_context_readonly>" in base_prompt
+    assert "<batch_terminology_data>" in base_prompt
+    assert '"src"' in base_prompt and '"tr"' in base_prompt
+    assert "soft background" in base_prompt.lower()
+    # Must stay 100% domain-agnostic with zero hardcoded tech/video examples
+    for forbidden in (
+        "Wayfinder",
+        "grill-me",
+        "40% off",
+        "打六折",
+        "Agent",
+        "Skill",
+        "Repo",
+        "Prompt",
+        "Token",
+        "CourseWriteService",
+        "它上面问",
+        "technical and educational",
+    ):
+        assert forbidden not in base_prompt, f"Found hardcoded domain token: {forbidden}"
+
+    prompt_with_custom = get_prompt(
+        "translate/standard_echo",
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE.value,
+        custom_prompt="自定义术语偏好：保留 Acme",
+    )
+    assert "自定义术语偏好：保留 Acme" in prompt_with_custom
 
 
 def test_text_skeleton_similarity_and_untranslated_detection():
@@ -128,15 +148,6 @@ def test_text_skeleton_similarity_and_untranslated_detection():
 
     # Non-CJK target -> NOT flagged
     assert not is_likely_untranslated(src_en, src_en, TargetLanguage.ENGLISH)
-
-
-def test_estimate_spoken_speed_ratio():
-    # 20 CJK chars + 1 Latin word (2.2) + 1 digit group (1.5) = 23.7 equiv chars
-    # natural_s = 23.7 / 4.3 ~= 5.5116s; in 2.5s slot -> ratio ~= 2.2046
-    tr = "这段测试句子包含二十个中文字符还有中文句 Wayfinder 2026"
-    ratio = estimate_spoken_speed_ratio(tr, 2500)
-    assert ratio > 1.7
-    assert estimate_spoken_speed_ratio("你好世界", 0) == 1.0
 
 
 def test_validate_echo_batch_rules():
@@ -258,7 +269,7 @@ def test_validate_echo_batch_rules():
     assert res_no_fallback.flagged["2"] == "untranslated"
 
 
-def test_targeted_repair_speed_trim_guardrails_and_budget_cap(monkeypatch):
+def test_stage1_structural_repair_with_neighbor_context_and_no_speed_trim(monkeypatch):
     # Build 40 items -> 5% budget cap = 2 repairs total
     items: List[SubtitleProcessData] = []
     for i in range(1, 41):
@@ -272,85 +283,16 @@ def test_targeted_repair_speed_trim_guardrails_and_budget_cap(monkeypatch):
             )
         )
 
-    # Item 5: short question with slot < 2500ms (1200ms) -> MUST be hard-skipped even if ratio > 1.7!
-    items[4] = SubtitleProcessData(
-        index=5,
-        original_text="What is Wayfinder?",
-        translated_text="Wayfinder 到底是什么工具呢？",
-        start_time=12000,
-        end_time=13200,  # 1200ms < 2500ms
-    )
-    assert estimate_spoken_speed_ratio(items[4].translated_text, 1200) > 1.7
-
-    # Item 6: slot >= 2500ms but len < 12 -> MUST be skipped
-    items[5] = SubtitleProcessData(
-        index=6,
-        original_text="API CLI SDK",
-        translated_text="API CLI SDK",  # 11 chars < 12
-        start_time=14000,
-        end_time=16600,
-    )
-
-    # Items 10, 15, 20, 25: eligible long fast sentences (slot >= 2500ms, len >= 12, ratio > 1.7)
-    # Item 20 has highest ratio, item 10 second highest, items 15 & 25 lower
+    # Even with very long translations in short slots, Stage-2 speed-trim does NOT exist anymore
     items[9] = SubtitleProcessData(
         index=10,
         original_text="Fast sentence ten with many details to explain quickly.",
-        translated_text="这是一段语速很快的长句，包含大量非常冗余的书面表达，需要适度凝练一下。",  # 34 chars / 2.6s -> ~3.04x
+        translated_text="这是一段语速很快的长句，包含大量非常冗余的书面表达，不应被字符数估算改写。",
         start_time=27000,
         end_time=29600,
     )
-    items[14] = SubtitleProcessData(
-        index=15,
-        original_text="Fast sentence fifteen with moderate excess words.",
-        translated_text="这是一段稍微偏长一点的中文译文，总共大约二十五个汉字左右。",  # 28 chars / 3.0s -> ~2.17x
-        start_time=42000,
-        end_time=45000,
-    )
-    items[19] = SubtitleProcessData(
-        index=20,
-        original_text="Fastest sentence twenty packed with extra phrasing.",
-        translated_text="这是全场语速最快的超级冗长句子，里面塞满了特别多可以删掉的书面废话外壳以及重复修辞表达。",  # 43 chars / 2.5s -> ~4.0x
-        start_time=57000,
-        end_time=59500,
-    )
-    items[24] = SubtitleProcessData(
-        index=25,
-        original_text="Fast sentence twenty five slightly over threshold.",
-        translated_text="这段译文也略微超过阈值限制，包含二十四个左右的中文字。",  # 26 chars / 3.0s -> ~2.01x
-        start_time=72000,
-        end_time=75000,
-    )
 
     called_keys: List[str] = []
-
-    def fake_repair_llm(*, messages, model, **kwargs):
-        payload = json.loads(messages[-1]["content"])
-        k = next(iter(payload.keys()))
-        called_keys.append(k)
-        return _fake_chat_response(json.dumps({k: f"凝练后的第{k}句事实保留"}, ensure_ascii=False))
-
-    monkeypatch.setattr("videocaptioner.core.translate.repair.call_llm", fake_repair_llm)
-
-    # Case A: 0 structural failures -> budget = int(40 * 0.05) = 2 -> only top-2 (20 and 10)
-    repairs = run_targeted_repairs(
-        items,
-        structural_failed_indices=[],
-        model="gpt-test",
-        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
-        context_bundle=None,
-        max_repair_ratio=0.05,
-        speed_trim_threshold=1.7,
-        speed_trim_min_slot_ms=2500,
-        thread_num=2,
-    )
-    assert set(called_keys) == {"20", "10"}
-    assert "5" not in repairs  # short question hard-skipped
-    assert "6" not in repairs  # len < 12 skipped
-    assert set(repairs.keys()) == {10, 20}
-
-    # Case B: 1 structural failure -> Stage 1 repairs index 3, leaving budget = 2 - 1 = 1 -> only #20 trimmed!
-    called_keys.clear()
     seen_system_prompts: Dict[str, str] = {}
 
     def fake_repair_with_struct(*, messages, model, **kwargs):
@@ -358,81 +300,24 @@ def test_targeted_repair_speed_trim_guardrails_and_budget_cap(monkeypatch):
         k = next(iter(payload.keys()))
         called_keys.append(k)
         seen_system_prompts[k] = messages[0]["content"]
-        if k == "3":
-            return _fake_chat_response(
-                json.dumps(
-                    {
-                        "3": {
-                            "src": items[2].original_text,
-                            "tr": "结构补翻后的第三句。",
-                        }
-                    },
-                    ensure_ascii=False,
-                )
+        return _fake_chat_response(
+            json.dumps(
+                {
+                    k: {
+                        "src": items[int(k) - 1].original_text,
+                        "tr": f"结构补翻后的第{k}句。",
+                    }
+                },
+                ensure_ascii=False,
             )
-        return _fake_chat_response(json.dumps({k: "凝练后的第20句要点"}, ensure_ascii=False))
+        )
 
     monkeypatch.setattr(
         "videocaptioner.core.translate.repair.call_llm", fake_repair_with_struct
     )
-    repairs_b = run_targeted_repairs(
-        items,
-        structural_failed_indices=[3],
-        model="gpt-test",
-        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
-        context_bundle=None,
-        max_repair_ratio=0.05,
-        thread_num=2,
-    )
-    assert set(repairs_b.keys()) == {3, 20}
-    assert repairs_b[3] == "结构补翻后的第三句。"
-    # Verify ±2 surrounding context lines were provided to Stage-1 repair
-    assert "Normal sentence number 1." in seen_system_prompts["3"]
-    assert "Normal sentence number 2." in seen_system_prompts["3"]
-    assert "Normal sentence number 4." in seen_system_prompts["3"]
-    assert "仅供参考语境与术语，请勿翻译它们" in seen_system_prompts["3"]
 
-
-def test_speed_trim_non_fatal_fallback_on_error_or_longer_output(monkeypatch):
-    items = [
-        SubtitleProcessData(
-            index=i,
-            original_text=f"Line {i}",
-            translated_text="普通短句。",
-            start_time=(i - 1) * 3000,
-            end_time=i * 3000,
-        )
-        for i in range(1, 41)
-    ]
-    orig_fast_1 = "这是一段语速过快需要凝练的长句，里面有很多可以精简的书面表达外壳。"
-    orig_fast_2 = "这是第二段语速非常快需要凝练的长句，也包含很多可以删减的书面冗词。"
-    items[9] = SubtitleProcessData(
-        index=10,
-        original_text="Fast line ten",
-        translated_text=orig_fast_1,
-        start_time=27000,
-        end_time=29600,
-    )
-    items[19] = SubtitleProcessData(
-        index=20,
-        original_text="Fast line twenty",
-        translated_text=orig_fast_2,
-        start_time=57000,
-        end_time=59500,
-    )
-
-    def flaky_trim_llm(*, messages, model, **kwargs):
-        payload = json.loads(messages[-1]["content"])
-        k = next(iter(payload.keys()))
-        if k == "20":
-            raise RuntimeError("Transient gateway timeout")
-        # Return output LONGER than original -> must be rejected silently
-        return _fake_chat_response(
-            json.dumps({k: orig_fast_1 + "额外又多写了一大堆废话"}, ensure_ascii=False)
-        )
-
-    monkeypatch.setattr("videocaptioner.core.translate.repair.call_llm", flaky_trim_llm)
-    repairs = run_targeted_repairs(
+    # Case A: 0 structural failures -> 0 repair calls (no Stage-2 speed-trim)
+    repairs_empty = run_targeted_repairs(
         items,
         structural_failed_indices=[],
         model="gpt-test",
@@ -440,24 +325,42 @@ def test_speed_trim_non_fatal_fallback_on_error_or_longer_output(monkeypatch):
         context_bundle=None,
         max_repair_ratio=0.05,
     )
-    # Neither threw nor replaced with bad/longer text
-    assert repairs == {}
+    assert repairs_empty == {}
+    assert called_keys == []
+
+    # Case B: Stage-1 structural failure repairs index 3 with ±2 surrounding context and domain-agnostic prompt
+    repairs_b = run_targeted_repairs(
+        items,
+        structural_failed_indices=[3],
+        model="gpt-test",
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+        context_bundle=None,
+        max_repair_ratio=0.05,
+    )
+    assert repairs_b == {3: "结构补翻后的第3句。"}
+    assert called_keys == ["3"]
+    assert "Normal sentence number 1." in seen_system_prompts["3"]
+    assert "Normal sentence number 2." in seen_system_prompts["3"]
+    assert "Normal sentence number 4." in seen_system_prompts["3"]
+    assert "仅供参考语境与术语，请勿翻译它们" in seen_system_prompts["3"]
+    assert "40% off" not in seen_system_prompts["3"]
+    assert "AI, Token, PR, Repo" not in seen_system_prompts["3"]
 
 
 def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monkeypatch):
     bundle = VideoContextBundle(
-        video_summary="AI 编码工作流实战演示",
+        video_summary="产品介绍与工作流程演示",
         glossary=[
             GlossaryEntry(
-                source="grill-me",
-                target="grill-me 追问技能",
-                note="需求澄清技能",
+                source="Atlas",
+                target="Atlas 系统",
+                note="核心产品名称",
                 priority=100,
             ),
             GlossaryEntry(
-                source="Wayfinder",
-                target="Wayfinder",
-                note="保留英文项目名",
+                source="Nova",
+                target="Nova",
+                note="保留原名",
                 priority=100,
             ),
         ],
@@ -466,9 +369,9 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
                 chapter_index=0,
                 start_ms=0,
                 end_ms=60000,
-                summary="开场介绍 Wayfinder 与 grill-me 技能",
+                summary="开场介绍 Atlas 与 Nova 的基本概念",
                 title="Intro",
-                perspective_notes="主讲人朗读屏幕 AI 提问时加引导词",
+                perspective_notes="主讲人引用屏幕上的一段访谈原话",
             )
         ],
     )
@@ -492,9 +395,7 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
         echo_anchoring=True,
         enable_targeted_repair=True,
         context_bundle=bundle,
-        max_repair_ratio=0.10,  # 20 items * 0.10 = 2 total budget (1 structural + 1 speed trim)
-        speed_trim_threshold=1.7,
-        speed_trim_min_slot_ms=2500,
+        max_repair_ratio=0.10,  # 20 items * 0.10 = 2 Stage-1 repair cap
     )
     assert isinstance(tr, LLMTranslator)
     tr._cache = isolated_cache
@@ -502,25 +403,21 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
     # Build 20 segments:
     # - Seg 2 triggers echo_mismatch across both batch attempts -> rescued by Stage-1 single-item repair
     # - Seg 4 triggers untranslated copy on attempt 1 -> fixed on batch attempt 2
-    # - Seg 10 is fast long sentence (slot=2600ms, ratio > 1.7) -> condensed in _post_translate_all Stage-2
-    # - Seg 12 is short question (slot=1200ms) -> hard-skipped
-    # - Seg 15 is another fast long sentence (lower ratio than seg 10) -> skipped because budget=2-1=1!
+    # - Seg 10 is a long translation -> untouched (Stage-2 speed-trim is removed)
     segs: List[ASRDataSeg] = []
     for i in range(1, 21):
         start_ms = (i - 1) * 3000
         end_ms = start_ms + 2800
-        text = f"Sentence {i} uses grill-me inside Wayfinder."
+        text = f"Sentence {i} mentions Atlas inside Nova."
         if i == 4:
             text = "This whole English sentence should never remain untranslated."
         elif i == 10:
             end_ms = start_ms + 2600
-        elif i == 12:
-            text = "What is Wayfinder?"
-            end_ms = start_ms + 1200
-        elif i == 15:
-            end_ms = start_ms + 2800
         segs.append(ASRDataSeg(text, start_ms, end_ms))
 
+    long_seg10_tr = (
+        "这是第十句较长的口语化中文译文，应当原样保留，不再触发基于字符数估算的二次删改。"
+    )
     batch_calls: List[Dict[str, str]] = []
     batch_system_prompts: List[str] = []
 
@@ -540,17 +437,7 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
                 # Untranslated English copy on attempt 1
                 out[k] = {"src": orig, "tr": orig}
             elif k == "10":
-                out[k] = {
-                    "src": orig,
-                    "tr": "这是第十句超级冗长的书面化表达译文，包含非常多可以删去的废话外壳和重复说明。",
-                }
-            elif k == "12":
-                out[k] = {"src": orig, "tr": "Wayfinder 到底是什么东西？"}
-            elif k == "15":
-                out[k] = {
-                    "src": orig,
-                    "tr": "这是第十五句稍微有点偏长的中文译文，语速略微高于一点七倍。",
-                }
+                out[k] = {"src": orig, "tr": long_seg10_tr}
             else:
                 out[k] = {"src": orig, "tr": f"第{k}句中文译文。"}
         return _fake_chat_response(json.dumps(out, ensure_ascii=False))
@@ -561,20 +448,16 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
         req = json.loads(messages[-1]["content"])
         k = next(iter(req.keys()))
         repair_calls.append(k)
-        if k == "2":
-            return _fake_chat_response(
-                json.dumps(
-                    {
-                        "2": {
-                            "src": segs[1].text,
-                            "tr": "第2句通过单条补翻精准修复。",
-                        }
-                    },
-                    ensure_ascii=False,
-                )
-            )
         return _fake_chat_response(
-            json.dumps({k: "第十句精简保留核心事实。"}, ensure_ascii=False)
+            json.dumps(
+                {
+                    "2": {
+                        "src": segs[1].text,
+                        "tr": "第2句通过单条补翻精准修复。",
+                    }
+                },
+                ensure_ascii=False,
+            )
         )
 
     monkeypatch.setattr(
@@ -589,22 +472,17 @@ def test_llm_translator_echo_repair_and_context_integration(isolated_cache, monk
     # Prompt included chapter context & matched glossary
     assert "<chapter_context_readonly>" in batch_system_prompts[0]
     assert "<batch_terminology_data>" in batch_system_prompts[0]
-    assert "grill-me 追问技能" in batch_system_prompts[0]
+    assert "Atlas 系统" in batch_system_prompts[0]
 
     # Batch ran 2 steps: step 1 got all except 2 & 4; step 2 retried only 2 & 4, fixing 4
     assert len(batch_calls) == 2
     assert set(batch_calls[1].keys()) == {"2", "4"}
 
-    # Repair ran Stage 1 for "2", then Stage 2 for "10" ONLY (budget = 2 - 1 = 1; "12" <2.5s skipped; "15" cut by budget)
-    assert repair_calls == ["2", "10"]
+    # Only Stage-1 structural repair ran for "2"; Stage-2 speed-trim never ran for "10"
+    assert repair_calls == ["2"]
     assert result.segments[1].translated_text == "第2句通过单条补翻精准修复。"
     assert result.segments[3].translated_text == "第4句中文译文。"
-    assert result.segments[9].translated_text == "第十句精简保留核心事实。"
-    assert result.segments[11].translated_text == "Wayfinder 到底是什么东西？"
-    assert (
-        result.segments[14].translated_text
-        == "这是第十五句稍微有点偏长的中文译文，语速略微高于一点七倍。"
-    )
+    assert result.segments[9].translated_text == long_seg10_tr
     tr.stop()
 
 
@@ -734,60 +612,6 @@ def test_parse_json_strict_keys_nested_malformed_and_duplicate_detection():
     with pytest.raises(DuplicateJSONKeyError) as exc_info:
         parse_json_strict_keys(dup_malformed_echo)
     assert exc_info.value.duplicate_keys == ["1"]
-
-
-def test_speed_trim_threadpool_propagates_llm_budget_contextvar(monkeypatch):
-    items = [
-        SubtitleProcessData(
-            index=i,
-            original_text=f"Line {i}",
-            translated_text="普通短句。",
-            start_time=(i - 1) * 3000,
-            end_time=i * 3000,
-        )
-        for i in range(1, 41)
-    ]
-    items[9] = SubtitleProcessData(
-        index=10,
-        original_text="Fast line ten",
-        translated_text="这是一段语速很快的长句，里面塞满了非常多可以精简的书面表达外壳。",
-        start_time=27000,
-        end_time=29600,
-    )
-    items[19] = SubtitleProcessData(
-        index=20,
-        original_text="Fast line twenty",
-        translated_text="这是第二段语速很快的长句，里面同样塞满了非常多可以精简的书面废话。",
-        start_time=57000,
-        end_time=59500,
-    )
-
-    observed_budgets: List[Any] = []
-
-    def fake_trim_llm(*, messages, model, **kwargs):
-        observed_budgets.append(get_active_llm_budget())
-        payload = json.loads(messages[-1]["content"])
-        k = next(iter(payload.keys()))
-        return _fake_chat_response(
-            json.dumps({k: f"精简第{k}句核心意思"}, ensure_ascii=False)
-        )
-
-    monkeypatch.setattr("videocaptioner.core.translate.repair.call_llm", fake_trim_llm)
-
-    with llm_budget_scope(max_attempts=10) as active_budget:
-        repairs = run_targeted_repairs(
-            items,
-            structural_failed_indices=[],
-            model="gpt-test",
-            target_language=TargetLanguage.SIMPLIFIED_CHINESE,
-            context_bundle=None,
-            max_repair_ratio=0.05,
-            thread_num=2,
-        )
-
-    assert set(repairs.keys()) == {10, 20}
-    assert len(observed_budgets) == 2
-    assert all(b is active_budget for b in observed_budgets)
 
 
 def test_mixed_numeric_and_non_numeric_keys_do_not_raise_typeerror(isolated_cache):
@@ -932,7 +756,7 @@ def test_shared_repair_budget_caps_stage1_structural_and_counts_http_attempts(
     assert tracker.repaired_ids == {10, 20, 30, 40, 50}
     assert tracker.skipped_over_budget == [60]
     assert "60" not in calls_per_key
-    assert "90" not in calls_per_key  # Stage-2 skipped because 0 budget remains
+    assert "90" not in calls_per_key
     assert tracker.logical_repair_calls == 6  # 4*1 + 1*2 logical calls for 5 unique items
     assert tracker.http_attempts == 0  # monkeypatched call_llm dispatches 0 real SDK HTTP requests
     assert tracker.snapshot()["logical_repair_calls"] == 6
@@ -1478,8 +1302,8 @@ def test_repair_http_attempts_tracks_sdk_temperature_retry_cap_rollback_and_cach
             cache_mod.disable_cache()
             sdk4.close()
 
-        # 5. Stage-2 speed-trim in worker thread also counts SDK temperature-400 retry accurately
-        def condense_with_temp_400(body: Dict[str, Any]):
+        # 5. End-to-end LLMTranslator Stage-1 repair inside worker thread with temp-400 fallback
+        def batch_and_stage1_with_temp_400(body: Dict[str, Any]):
             if "temperature" in body:
                 return httpx.Response(
                     400,
@@ -1492,47 +1316,55 @@ def test_repair_http_attempts_tracks_sdk_temperature_retry_cap_rollback_and_cach
                         }
                     },
                 )
+            sys_content = body["messages"][0]["content"]
             payload = json.loads(body["messages"][-1]["content"])
-            k = next(iter(payload.keys()))
-            return {k: "精简核心要点。"}
+            if "You are repairing ONE single subtitle line" in sys_content:
+                return {k: {"src": src, "tr": "单条补翻成功。"} for k, src in payload.items()}
+            # Batch attempts persistently mismatch key "2" to force Stage-1 single-item repair
+            out = {}
+            for k, src in payload.items():
+                if k == "2":
+                    out[k] = {"src": "Mismatched echo line", "tr": "错位译文"}
+                else:
+                    out[k] = {"src": src, "tr": f"第{k}句译文。"}
+            return out
 
-        items_s2 = [
-            SubtitleProcessData(
-                index=i,
-                original_text=f"Sentence {i}.",
-                translated_text="普通短句。",
-                start_time=(i - 1) * 3000,
-                end_time=i * 3000,
-            )
-            for i in range(1, 21)
-        ]
-        items_s2[9] = SubtitleProcessData(
-            index=10,
-            original_text="Fast sentence ten with redundant phrasing.",
-            translated_text="这是一段语速很快的长句，里面塞满了非常多可以精简的书面表达外壳。",
-            start_time=27000,
-            end_time=29600,
+        sdk5, reqs5 = _install_mock_sdk_transport(
+            monkeypatch, batch_and_stage1_with_temp_400
         )
-        sdk5, reqs5 = _install_mock_sdk_transport(monkeypatch, condense_with_temp_400)
+        tr_cache5 = Cache(str(tmp_path / "tr_cache5"))
+        tr5 = LLMTranslator(
+            thread_num=2,
+            batch_num=20,
+            target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+            model="offline-contract-model",
+            custom_prompt="",
+            is_reflect=False,
+            update_callback=None,
+            echo_anchoring=True,
+            enable_targeted_repair=True,
+            max_repair_ratio=0.10,
+        )
+        tr5._cache = tr_cache5
         try:
-            tracker5 = RepairBudgetTracker(total_items=20, max_repair_ratio=0.05)
-            with llm_budget_scope(max_attempts=5) as global_budget5:
-                res5 = run_targeted_repairs(
-                    items_s2,
-                    structural_failed_indices=[],
-                    model="offline-contract-model",
-                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
-                    context_bundle=None,
-                    max_repair_ratio=0.05,
-                    budget_tracker=tracker5,
-                    thread_num=2,
-                )
-            assert res5 == {10: "精简核心要点。"}
-            assert len(reqs5) == 2
-            assert global_budget5.attempts_used == 2
-            assert tracker5.http_attempts == 2
-            assert tracker5.logical_repair_calls == 1
+            asr5 = ASRData(
+                [
+                    ASRDataSeg(f"Line {i} text.", (i - 1) * 2000, i * 2000)
+                    for i in range(1, 21)
+                ]
+            )
+            with llm_budget_scope(max_attempts=10) as global_budget5:
+                out5 = tr5.translate_subtitle(asr5)
+            assert out5.segments[1].translated_text == "单条补翻成功。"
+            # Batch attempt 1 (400 + retry = 2) + batch attempt 2 (1, compat cached) + Stage-1 repair (1) = 4 HTTP calls
+            assert len(reqs5) == 4
+            assert global_budget5.attempts_used == 4
+            assert tr5.last_repair_budget is not None
+            assert tr5.last_repair_budget.http_attempts == 1
+            assert tr5.last_repair_budget.logical_repair_calls == 1
         finally:
+            tr5.stop()
+            tr_cache5.close()
             sdk5.close()
     finally:
         cache_mod.disable_cache()
