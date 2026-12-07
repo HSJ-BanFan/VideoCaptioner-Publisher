@@ -413,6 +413,7 @@ def run(args: Namespace, config: dict) -> int:
 
             type_map = {"llm": TranslatorType.OPENAI, "bing": TranslatorType.BING, "google": TranslatorType.GOOGLE}
             is_llm_translator = translator_service == "llm"
+            pacing_hint = bool(get(config, "translate.pacing_hint", True))
             translator = TranslatorFactory.create_translator(
                 translator_type=type_map.get(translator_service, TranslatorType.OPENAI),
                 thread_num=thread_num,
@@ -426,6 +427,7 @@ def run(args: Namespace, config: dict) -> int:
                 enable_targeted_repair=targeted_repair if is_llm_translator else False,
                 context_bundle=context_bundle if is_llm_translator else None,
                 max_repair_ratio=max_repair_ratio,
+                include_slot_durations=pacing_hint if is_llm_translator else False,
             )
             asr_data = translator.translate_subtitle(asr_data)
 

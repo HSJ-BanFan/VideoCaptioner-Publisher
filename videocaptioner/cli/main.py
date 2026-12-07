@@ -179,6 +179,7 @@ def _build_subtitle_parser(subparsers) -> None:
     proc.add_argument("--optimize", action="store_true", help="Enable LLM subtitle optimization (enabled by default)")
     proc.add_argument("--no-optimize", action="store_true", help="Skip LLM subtitle optimization")
     proc.add_argument("--no-translate", action="store_true", help="Skip translation")
+    proc.add_argument("--no-pacing-hint", action="store_true", help=argparse.SUPPRESS)
     proc.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
     proc.add_argument("--display-split", action="store_true",
                       help="Split long translated sentences for display (for subtitle-only export without dubbing)")
@@ -373,6 +374,7 @@ def _build_process_parser(subparsers) -> None:
     pipe.add_argument("--optimize", action="store_true", help="Enable AI subtitle polish (enabled by default)")
     pipe.add_argument("--no-optimize", action="store_true", help="Skip AI subtitle polish")
     pipe.add_argument("--no-translate", action="store_true", help="Skip translation")
+    pipe.add_argument("--no-pacing-hint", action="store_true", help=argparse.SUPPRESS)
     pipe.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
     pipe.add_argument("--display-split", action="store_true",
                       help="Split long translated sentences for display (ignored when --dub is active)")
@@ -631,6 +633,8 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("subtitle.batch_size", getattr(args, "batch_size", None))
 
     # Translate
+    if getattr(args, "no_pacing_hint", False):
+        _set("translate.pacing_hint", False)
     _set("translate.service", getattr(args, "translator", None))
     _set("translate.target_language", getattr(args, "target_language", None))
     if getattr(args, "reflect", False):

@@ -5,6 +5,8 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli.commands import process as process_cmd
 from videocaptioner.cli.commands import subtitle as subtitle_cmd
@@ -185,6 +187,7 @@ def test_subtitle_v131_default_quality_first_orchestration(tmp_path, monkeypatch
     assert t_kwargs["enable_targeted_repair"] is True
     assert t_kwargs["context_bundle"] is fake_bundle
     assert t_kwargs["max_repair_ratio"] == 0.05
+    assert t_kwargs["include_slot_durations"] is True
     assert "speed_trim_threshold" not in t_kwargs
     assert "speed_trim_min_slot_ms" not in t_kwargs
 
@@ -193,6 +196,22 @@ def test_subtitle_v131_default_quality_first_orchestration(tmp_path, monkeypatch
     srt_text = out.read_text(encoding="utf-8")
     assert "你好，世界" in srt_text
     assert "你好，世界。" not in srt_text
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_subtitle_pacing_config_is_forwarded(tmp_path, monkeypatch, enabled):
+    srt = tmp_path / "talk.srt"
+    _make_word_srt(srt)
+    translator = MagicMock()
+    translator.translate_subtitle.return_value = _fake_translated_asr()
+    create = MagicMock(return_value=translator)
+    monkeypatch.setattr("videocaptioner.core.translate.factory.TranslatorFactory.create_translator", create)
+    result = subtitle_cmd.run(
+        _make_subtitle_args(srt, tmp_path / "out.srt", no_optimize=True, no_split=True, no_auto_glossary=True),
+        _make_llm_config(translate={"service": "llm", "pacing_hint": enabled}),
+    )
+    assert result == EXIT.SUCCESS
+    assert create.call_args.kwargs["include_slot_durations"] is enabled
 
 
 def test_subtitle_opt_in_sentence_first_uses_sentence_grouper(tmp_path, monkeypatch):

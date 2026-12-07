@@ -32,6 +32,7 @@ class TranslatorFactory:
         enable_targeted_repair: bool = False,
         context_bundle: Optional[VideoContextBundle] = None,
         max_repair_ratio: float = 0.05,
+        include_slot_durations: bool = False,
     ) -> BaseTranslator:
         """创建翻译器实例"""
         try:
@@ -52,6 +53,7 @@ class TranslatorFactory:
                     enable_targeted_repair=enable_targeted_repair,
                     context_bundle=context_bundle,
                     max_repair_ratio=max_repair_ratio,
+                    include_slot_durations=include_slot_durations,
                 )
             elif translator_type == TranslatorType.GOOGLE:
                 batch_num = 5

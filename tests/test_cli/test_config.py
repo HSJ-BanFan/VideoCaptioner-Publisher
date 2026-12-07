@@ -45,6 +45,7 @@ def test_v13_subtitle_and_translate_defaults():
     assert tr["echo_anchoring"] is True
     assert tr["targeted_repair"] is True
     assert tr["max_repair_ratio"] == 0.05
+    assert tr["pacing_hint"] is True
     assert "speed_trim_threshold" not in tr
     assert "speed_trim_min_slot_ms" not in tr
 

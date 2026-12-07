@@ -60,6 +60,7 @@ class LLMTranslator(BaseTranslator):
         enable_targeted_repair: bool = False,
         context_bundle: Optional[VideoContextBundle] = None,
         max_repair_ratio: float = 0.05,
+        include_slot_durations: bool = False,
     ):
         super().__init__(
             thread_num=thread_num,
@@ -75,6 +76,7 @@ class LLMTranslator(BaseTranslator):
         self.enable_targeted_repair = enable_targeted_repair
         self.context_bundle = context_bundle
         self.max_repair_ratio = max_repair_ratio
+        self.include_slot_durations = bool(include_slot_durations)
         self._repair_lock = threading.Lock()
         self._structural_repaired_indices: set[int] = set()
         self._repair_budget: Optional[RepairBudgetTracker] = None
@@ -126,6 +128,22 @@ class LLMTranslator(BaseTranslator):
         chapter = self.context_bundle.get_chapter_for_time(start_time)
         return chapter.chapter_index if chapter is not None else 0
 
+    @staticmethod
+    def _build_slot_durations_block(subtitle_chunk: List[SubtitleProcessData]) -> str:
+        durations = [
+            f"{d.index}: {max(0.1, round((d.end_time - d.start_time) / 1000.0, 1)):.1f}s"
+            for d in subtitle_chunk
+            if d.end_time > d.start_time
+        ]
+        if not durations:
+            return ""
+        return "\n".join([
+            "<slot_durations_readonly>",
+            "Spoken duration per key (read-only pacing reference; never copy into output):",
+            *(" | ".join(durations[i:i + 10]) for i in range(0, len(durations), 10)),
+            "</slot_durations_readonly>",
+        ])
+
     def _build_system_prompt(self, subtitle_chunk: List[SubtitleProcessData]) -> str:
         if self.is_reflect:
             prompt_name = "translate/reflect"
@@ -140,6 +158,10 @@ class LLMTranslator(BaseTranslator):
         )
 
         extra_sections: List[str] = []
+        if self.include_slot_durations:
+            duration_block = self._build_slot_durations_block(subtitle_chunk)
+            if duration_block:
+                extra_sections.append(duration_block)
         if self.context_bundle is not None:
             chapter = (
                 self.context_bundle.get_chapter_for_time(subtitle_chunk[0].start_time)

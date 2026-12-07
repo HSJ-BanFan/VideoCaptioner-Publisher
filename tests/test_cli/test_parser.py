@@ -7,6 +7,17 @@ from videocaptioner.cli.commands.process import _resolve_final_output_path
 from videocaptioner.cli.main import _build_cli_overrides, build_parser, main
 
 
+@pytest.mark.parametrize("command", ["subtitle", "process"])
+def test_pacing_switch_is_hidden_and_overrides_config(command, capsys):
+    parser = build_parser()
+    args = parser.parse_args([command, "input.srt", "--no-pacing-hint"])
+    assert _build_cli_overrides(args)["translate"]["pacing_hint"] is False
+    assert "pacing_hint" not in _build_cli_overrides(parser.parse_args([command, "input.srt"])).get("translate", {})
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, "--help"])
+    assert "--no-pacing-hint" not in capsys.readouterr().out
+
+
 class TestMainParser:
     def test_no_args_tries_gui(self, monkeypatch):
         # No args: tries to launch GUI. Mock GUI import to avoid opening it in tests.

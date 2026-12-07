@@ -55,6 +55,62 @@ def _fake_chat_response(content: str) -> Any:
     )
 
 
+@pytest.mark.parametrize("echo", [False, True])
+def test_slot_pacing_preserves_user_json_and_echo(monkeypatch, echo):
+    translator = TranslatorFactory.create_translator(
+        TranslatorType.OPENAI, echo_anchoring=echo, include_slot_durations=True,
+    )
+    assert isinstance(translator, LLMTranslator)
+    chunk = [
+        SubtitleProcessData(index=1, original_text="How do you best use it?", start_time=129160, end_time=130280),
+        SubtitleProcessData(index=2, original_text="So, cheers, pals.", start_time=905960, end_time=906680),
+        SubtitleProcessData(index=3, original_text="Hello", start_time=0, end_time=0),
+    ]
+    original = {str(d.index): d.original_text for d in chunk}
+    translated = {"1": "怎么用最好？", "2": "谢谢，朋友们。", "3": "你好"}
+    response = {k: {"src": original[k], "tr": v} for k, v in translated.items()} if echo else translated
+    calls = []
+
+    def fake_call(messages, model):
+        calls.append(messages)
+        return _fake_chat_response(json.dumps(response, ensure_ascii=False))
+
+    monkeypatch.setattr("videocaptioner.core.translate.llm_translator.call_llm", fake_call)
+    assert [d.translated_text for d in translator._translate_chunk(chunk)] == list(translated.values())
+    assert len(calls) == 1
+    system = calls[0][0]["content"]
+    assert "1: 1.1s | 2: 0.7s" in system
+    assert "3: 0.0s" not in system
+    assert json.loads(calls[0][1]["content"]) == original
+    if echo:
+        assert validate_echo_batch(response, original, translator.target_language).is_valid
+
+
+def test_slot_pacing_opt_in_valid_timestamps_and_cache_identity():
+    translator = TranslatorFactory.create_translator(TranslatorType.OPENAI)
+    assert isinstance(translator, LLMTranslator)
+    chunk = [SubtitleProcessData(index=1, original_text="Hello", start_time=100, end_time=1200)]
+    original_key = translator._get_cache_key(chunk)
+    assert "Spoken duration per key" not in translator._build_system_prompt(chunk)
+    translator.include_slot_durations = True
+    assert translator._get_cache_key(chunk) != original_key
+    assert "1: 1.1s" in translator._build_system_prompt(chunk)
+    chunk[0].end_time = 4000
+    assert "1: 3.9s" in translator._build_system_prompt(chunk)
+    for end in (0, 100):
+        chunk[0].end_time = end
+        assert translator._build_slot_durations_block(chunk) == ""
+        assert "Spoken duration per key" not in translator._build_system_prompt(chunk)
+
+
+@pytest.mark.parametrize("name", ["standard", "standard_echo"])
+def test_pacing_prompts_are_domain_neutral_without_hard_limits(name):
+    prompt = get_prompt(f"translate/{name}", target_language="Chinese", custom_prompt="")
+    for forbidden in ("technical/educational", "code identifier", "file path", "max_chars", "Wayfinder"):
+        assert forbidden not in prompt
+    assert "never drop facts" in prompt
+
+
 @pytest.fixture
 def isolated_cache(tmp_path, monkeypatch):
     tr_cache = Cache(str(tmp_path / "tr_cache"))

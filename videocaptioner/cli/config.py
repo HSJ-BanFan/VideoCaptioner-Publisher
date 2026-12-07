@@ -118,6 +118,7 @@ DEFAULTS: Dict[str, Any] = {
         "echo_anchoring": True,
         "targeted_repair": True,
         "max_repair_ratio": 0.05,
+        "pacing_hint": True,
     },
     "synthesize": {
         "subtitle_mode": "soft",
