@@ -54,6 +54,12 @@ def test_short_punctuation_spacing_is_normalized_without_similarity_tolerance():
     assert _validate_split_result("A,B,C,D.", ["A,", "B,", "C,", "D."], 26, 20)[0]
 
 
+@pytest.mark.parametrize("closer", ['"', "”", ")", "）", "]", "】"])
+def test_break_after_quoted_or_bracketed_punctuation_passes_without_feedback(closer):
+    left = "Keep this record." + closer
+    assert _validate_split_result(left + "Then continue.", [left, "Then continue."], 26, 20)[0]
+
+
 @pytest.mark.parametrize("replacement", ["50", "do", "alot"])
 def test_content_conservation_rejects_small_meaning_changes_in_long_text(replacement):
     prefix = "Keep this record unchanged. " * 40
