@@ -73,7 +73,7 @@ class DubbingConfig:
     speaker_profiles: dict[str, SpeakerProfile] = field(default_factory=dict)
     style_prompt: str = ""
     fit_mode: FitMode = "tempo"
-    max_speed: float = 1.35
+    max_speed: float = 1.40
     target_padding_ms: int = 80
     merge_phrases: bool = True
     trim_silence: bool = True
@@ -90,6 +90,11 @@ class DubbingConfig:
     dubbed_audio_volume: float = 1.0
     display_max_cjk: int = 24
     display_soft_tolerance: int = 2
+    max_early_borrow_ms: int = 450
+    max_lookahead_push_ms: int = 650
+    native_rate_resynthesis: bool = True
+    native_rate_min_speed: float = 1.15
+    native_rate_max_speed: float = 1.40
 
 
 @dataclass

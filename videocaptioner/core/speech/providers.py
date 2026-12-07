@@ -6,7 +6,7 @@ import hashlib
 import time
 import wave
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 import edge_tts
 import requests
@@ -23,6 +23,7 @@ class SpeechSynthesizer(Protocol):
     """Provider-neutral synthesis interface used by the dubbing pipeline."""
 
     config: SpeechProviderConfig
+    supports_request_speed: bool = False
 
     def synthesize(self, request: SynthesisRequest) -> SynthesisResult:
         """Synthesize one utterance to ``request.output_path``."""
@@ -47,6 +48,7 @@ class EdgeTTSSpeechSynthesizer:
     """
 
     DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
+    supports_request_speed = True
 
     def __init__(self, config: SpeechProviderConfig):
         self.config = config
@@ -57,7 +59,8 @@ class EdgeTTSSpeechSynthesizer:
         voice = request.voice or self.config.default_voice or self.DEFAULT_VOICE
         path = Path(request.output_path).with_suffix(".mp3")
         path.parent.mkdir(parents=True, exist_ok=True)
-        asyncio_words = asyncio.run(self._save(request.text, voice, path))
+        rate = self._edge_rate(request.speed)
+        asyncio_words = asyncio.run(self._save(request.text, voice, path, rate=rate))
         if not path.exists() or path.stat().st_size <= 0:
             raise ValueError("Edge TTS returned an empty audio file")
         return SynthesisResult(
@@ -65,7 +68,8 @@ class EdgeTTSSpeechSynthesizer:
             voice=voice,
             format="mp3",
             provider_metadata={
-                "rate": self._edge_rate(),
+                "rate": rate,
+                "speed": request.speed if request.speed is not None else self.config.speed,
                 "volume": self._edge_volume(),
                 "pitch": "+0Hz",
                 "boundary_count": len(asyncio_words),
@@ -73,11 +77,11 @@ class EdgeTTSSpeechSynthesizer:
             word_boundaries=asyncio_words,
         )
 
-    async def _save(self, text: str, voice: str, path: Path) -> list[dict[str, Any]]:
+    async def _save(self, text: str, voice: str, path: Path, *, rate: str) -> list[dict[str, Any]]:
         communicate = edge_tts.Communicate(
             text=text.strip(),
             voice=voice,
-            rate=self._edge_rate(),
+            rate=rate,
             volume=self._edge_volume(),
             pitch="+0Hz",
             boundary="WordBoundary",
@@ -106,8 +110,8 @@ class EdgeTTSSpeechSynthesizer:
         await communicate.save(str(path))
         return []
 
-    def _edge_rate(self) -> str:
-        percent = round((self.config.speed - 1.0) * 100)
+    def _edge_rate(self, speed: Optional[float] = None) -> str:
+        percent = round(((self.config.speed if speed is None else speed) - 1.0) * 100)
         percent = max(-50, min(100, percent))
         return f"{percent:+d}%"
 
@@ -121,6 +125,7 @@ class SiliconFlowSpeechSynthesizer:
     """SiliconFlow CosyVoice2-compatible synthesizer."""
 
     DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
+    supports_request_speed = True
 
     def __init__(self, config: SpeechProviderConfig):
         if not config.api_key:
@@ -137,7 +142,7 @@ class SiliconFlowSpeechSynthesizer:
             "voice": voice,
             "response_format": self.config.response_format,
             "sample_rate": self.config.sample_rate,
-            "speed": self.config.speed,
+            "speed": request.speed if request.speed is not None else self.config.speed,
             "gain": self.config.gain,
             "stream": False,
         }
@@ -232,6 +237,7 @@ class GeminiSpeechSynthesizer:
 
     DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     SAMPLE_RATE = 24000
+    supports_request_speed = False
 
     def __init__(self, config: SpeechProviderConfig):
         if not config.api_key:

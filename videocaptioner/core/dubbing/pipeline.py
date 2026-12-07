@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
@@ -169,6 +171,26 @@ class _PhraseGroup:
     speed_factor: float = 1.0
     word_boundaries: list[dict[str, Any]] = field(default_factory=list)
     warning: Optional[str] = None
+    initial_trimmed_duration_ms: int = 0
+    native_speed_factor: float = 1.0
+    atempo_factor: float = 1.0
+    effective_speed_factor: float = 1.0
+    speed_method: str = "none"
+    borrowed_early_ms: int = 0
+    borrowed_push_ms: int = 0
+    raw_cache_hit: bool = False
+
+
+@dataclass(frozen=True)
+class _GroupPlan:
+    start_ms: int
+    speed: float
+    gap_ms: int
+    natural_end_ms: int
+    hard_end_ms: int
+    borrowed_early_ms: int
+    borrowed_push_ms: int
+    tail_emergency: bool = False
 
 
 @dataclass
@@ -250,6 +272,11 @@ class DubbingPipeline:
 
         groups = [grp for grp in ordered_groups if grp is not None]
 
+        for grp in groups:
+            grp.initial_trimmed_duration_ms = grp.trimmed_duration_ms
+        cb(81, "native-rate resynthesis")
+        native_stats = self._apply_native_rate_resynthesis(groups, work)
+
         cb(82, "scheduling and fitting phrase groups")
         warnings = self._schedule_and_fit_groups(groups, work)
 
@@ -294,6 +321,7 @@ class DubbingPipeline:
             warnings,
             display_cue_count=len(display_cues),
             display_timing_sources=display_timing_sources,
+            native_stats=native_stats,
         )
         cb(100, "completed")
         return DubbingResult(
@@ -449,9 +477,11 @@ class DubbingPipeline:
             end_ms=grp_segs[-1].end_ms,
         )
 
-    def _synthesize_and_trim_group(self, group: _PhraseGroup, work: Path) -> _PhraseGroup:
+    def _synthesize_and_trim_group(
+        self, group: _PhraseGroup, work: Path, *, speed: Optional[float] = None,
+    ) -> _PhraseGroup:
         rep_seg = group.segments[0]
-        cache_hash = self._raw_cache_key(group.tts_text, rep_seg)
+        cache_hash = self._raw_cache_key(group.tts_text, rep_seg, speed=speed)
         ext = self._provider_extension()
         raw_path = work / f"raw_{cache_hash}.{ext}"
         words_path = work / f"raw_{cache_hash}.words.json"
@@ -468,8 +498,9 @@ class DubbingPipeline:
                 except Exception:
                     group.word_boundaries = []
 
+        group.raw_cache_hit = reusable_raw
         if not reusable_raw:
-            synth_res = self._synthesize_once_with_error_recovery(group.tts_text, rep_seg, raw_path)
+            synth_res = self._synthesize_once_with_error_recovery(group.tts_text, rep_seg, raw_path, speed=speed)
             group.raw_path = synth_res.output_path
             group.word_boundaries = list(synth_res.word_boundaries or [])
             if group.word_boundaries:
@@ -494,11 +525,12 @@ class DubbingPipeline:
         return group
 
     def _synthesize_once_with_error_recovery(
-        self, text: str, rep_seg: DubbingSegment, raw_path: Path
+        self, text: str, rep_seg: DubbingSegment, raw_path: Path, *, speed: Optional[float] = None,
     ):
         """Synthesize raw audio without duration-based re-requests; retry once only on transport/empty errors."""
         last_exc: Exception | None = None
-        for attempt in range(2):
+        attempts = 2 if speed is None else 1
+        for attempt in range(attempts):
             try:
                 raw_path.unlink(missing_ok=True)
                 result = self.synthesizer.synthesize(
@@ -509,6 +541,7 @@ class DubbingPipeline:
                         style_prompt=rep_seg.style_prompt,
                         clone_audio_path=rep_seg.clone_audio_path,
                         clone_audio_text=rep_seg.clone_audio_text,
+                        speed=speed,
                     )
                 )
                 out_file = Path(result.output_path)
@@ -517,10 +550,152 @@ class DubbingPipeline:
                 return result
             except Exception as exc:
                 last_exc = exc
-                if attempt == 1:
+                if attempt == attempts - 1:
                     raise
         assert last_exc is not None
         raise last_exc
+
+    @staticmethod
+    def _estimate_lookahead_slack_ms(
+        groups: list[_PhraseGroup], idx: int, nominal_timeline_end: int,
+        breath_gap_ms: int, tight_gap_ms: int, window: int = 3,
+    ) -> int:
+        slack = 0.0
+        for j in range(idx + 1, min(len(groups), idx + window + 1)):
+            following = groups[j]
+            slack += max(0, following.start_ms - groups[j - 1].end_ms - tight_gap_ms)
+            slack += 0.85 * max(
+                0, following.end_ms - following.start_ms - following.trimmed_duration_ms - tight_gap_ms,
+            )
+            if j == len(groups) - 1:
+                slack += max(0, nominal_timeline_end - following.end_ms)
+        return int(slack)
+
+    def _compute_group_plan(
+        self, groups: list[_PhraseGroup], i: int, actual_cursor: int, nominal_timeline_end: int,
+    ) -> _GroupPlan:
+        grp = groups[i]
+        last = i == len(groups) - 1
+        nom_s, nom_e = grp.start_ms, grp.end_ms
+        nom_dur = max(0, nom_e - nom_s)
+        max_early = max(0, max(min(180, self.config.max_shift_ms), self.config.max_early_borrow_ms))
+        earliest_s = max(actual_cursor, max(0, nom_s - max_early))
+        placed_s = max(actual_cursor, nom_s)
+        borrow_early = 0
+        if grp.trimmed_duration_ms > nom_dur and earliest_s < nom_s:
+            borrow_early = min(nom_s - earliest_s, grp.trimmed_duration_ms - nom_dur)
+            placed_s = nom_s - borrow_early
+
+        next_nom_s = groups[i + 1].start_ms if not last else nominal_timeline_end
+        breath_gap_ms = max(25, self.config.min_inter_group_gap_ms)
+        tight_gap_ms = min(65, breath_gap_ms)
+        source_pause = max(0, next_nom_s - nom_e)
+        req_gap = 0 if last else (breath_gap_ms if source_pause >= breath_gap_ms else tight_gap_ms)
+        if (
+            not last and grp.segments[-1].source_text
+            and not _source_sentence_ends(grp.segments[-1])
+            and self._same_voice_identity(grp.segments[-1], groups[i + 1].segments[0])
+            and source_pause < 350
+        ):
+            req_gap = 25
+
+        base_push = max(0, self.config.max_shift_ms)
+        max_push = max(base_push, self.config.max_lookahead_push_ms)
+        slack = self._estimate_lookahead_slack_ms(groups, i, nominal_timeline_end, breath_gap_ms, tight_gap_ms)
+        effective_push = min(max_push, max(base_push, slack))
+        natural_end = nominal_timeline_end if last else max(placed_s + 100, next_nom_s - req_gap)
+        hard_ceil = nominal_timeline_end if last else min(
+            nominal_timeline_end - 80,
+            max(natural_end, nom_e + effective_push - req_gap),
+            groups[i + 1].end_ms - req_gap - 120,
+        )
+        # The next-group reservation must also bound the natural allowance under pressure.
+        natural_end = min(natural_end, hard_ceil)
+        avail_natural = max(1, natural_end - placed_s)
+        avail_push = max(1, hard_ceil - placed_s)
+        factor = 1.0
+        emergency = False
+        if self.config.fit_mode == "tempo" and nom_dur > 0:
+            comfort_cap = min(1.22, self.config.max_speed)
+            if grp.trimmed_duration_ms > avail_natural:
+                req_natural = grp.trimmed_duration_ms / avail_natural
+                factor = req_natural if req_natural <= comfort_cap else min(
+                    self.config.max_speed, max(comfort_cap, grp.trimmed_duration_ms / avail_push),
+                )
+            if last and placed_s + grp.trimmed_duration_ms / max(1.0, factor) > nominal_timeline_end:
+                factor = min(2.0, grp.trimmed_duration_ms / max(1, nominal_timeline_end - placed_s))
+                emergency = True
+        borrow_push = max(0, int(round(placed_s + grp.trimmed_duration_ms / max(1.0, factor) - natural_end)))
+        return _GroupPlan(int(placed_s), factor, req_gap, natural_end, hard_ceil, int(borrow_early), borrow_push, emergency)
+
+    def _synthesize_and_trim_group_at_speed(
+        self, group: _PhraseGroup, work: Path, request_speed: float,
+    ) -> _PhraseGroup:
+        replacement = replace(group, word_boundaries=[])
+        return self._synthesize_and_trim_group(replacement, work, speed=request_speed)
+
+    def _apply_native_rate_resynthesis(self, groups: list[_PhraseGroup], work: Path) -> dict[str, Any]:
+        if (
+            not groups or not self.config.native_rate_resynthesis or self.config.fit_mode != "tempo"
+            or not getattr(self.synthesizer, "supports_request_speed", False)
+        ):
+            return {}
+        started = time.perf_counter()
+        cursor = 0
+        timeline_end = max(g.end_ms for g in groups)
+        candidates: list[tuple[int, float, float]] = []
+        for i, grp in enumerate(groups):
+            plan = self._compute_group_plan(groups, i, cursor, timeline_end)
+            cursor = plan.start_ms + int(round(grp.trimmed_duration_ms / max(1.0, plan.speed))) + plan.gap_ms
+            if plan.speed >= self.config.native_rate_min_speed:
+                target = min(self.config.native_rate_max_speed, self.config.max_speed, plan.speed)
+                if target > 1.0:
+                    candidates.append((i, target, round(self.config.speed * target, 3)))
+        stats: dict[str, Any] = {
+            "candidates": len(candidates), "accepted": 0, "fallback_to_atempo": 0,
+            "synthesis_requests": 0, "cache_hits": 0,
+            "dry_run_ms": round((time.perf_counter() - started) * 1000, 3), "groups": [],
+        }
+        locks = {
+            self._raw_cache_key(groups[i].tts_text, groups[i].segments[0], speed): threading.Lock()
+            for i, _target, speed in candidates
+        }
+
+        def synthesize(i: int, speed: float) -> _PhraseGroup:
+            grp = groups[i]
+            key = self._raw_cache_key(grp.tts_text, grp.segments[0], speed)
+            with locks[key]:
+                return self._synthesize_and_trim_group_at_speed(grp, work, speed)
+
+        with ThreadPoolExecutor(max_workers=max(1, self.config.tts_workers)) as executor:
+            futures = {
+                executor.submit(synthesize, i, speed): (i, target, speed)
+                for i, target, speed in candidates
+            }
+            for future in as_completed(futures):
+                i, target, speed = futures[future]
+                original = groups[i]
+                detail: dict[str, Any] = {"group_id": original.group_id, "request_speed": speed, "target_mult": round(target, 4)}
+                try:
+                    replacement = future.result()
+                    stats["cache_hits" if replacement.raw_cache_hit else "synthesis_requests"] += 1
+                    detail["raw_cache_hit"] = replacement.raw_cache_hit
+                    if not 0 < replacement.trimmed_duration_ms < original.initial_trimmed_duration_ms * 0.97:
+                        raise ValueError("native audio did not shorten by more than 3 percent")
+                    replacement.native_speed_factor = round(target, 4)
+                    groups[i] = replacement
+                    stats["accepted"] += 1
+                    detail["accepted"] = True
+                    detail["trimmed_duration_ms"] = replacement.trimmed_duration_ms
+                except Exception as exc:
+                    if "raw_cache_hit" not in detail:
+                        stats["synthesis_requests"] += 1
+                    stats["fallback_to_atempo"] += 1
+                    detail.update({"accepted": False, "reason": str(exc)})
+                stats["groups"].append(detail)
+        stats["groups"].sort(key=lambda item: item["group_id"])
+        stats["wall_seconds"] = round(time.perf_counter() - started, 4)
+        return stats
 
     def _schedule_and_fit_groups(self, groups: list[_PhraseGroup], work: Path) -> list[str]:
         warnings: list[str] = []
@@ -529,78 +704,28 @@ class DubbingPipeline:
 
         n = len(groups)
         nominal_timeline_end = max(g.end_ms for g in groups)
-        breath_gap_ms = max(25, self.config.min_inter_group_gap_ms)
-        tight_gap_ms = min(65, breath_gap_ms)
-        max_early_ms = min(180, self.config.max_shift_ms)
-        max_push_ms = max(0, self.config.max_shift_ms)
 
         # Single-pass exact scheduling using real post-atempo durations (eliminates cumulative cursor drift)
         actual_cursor = 0
         for i, grp in enumerate(groups):
-            nom_s = grp.start_ms
-            nom_e = grp.end_ms
-            next_nom_s = groups[i + 1].start_ms if i + 1 < n else nominal_timeline_end
+            plan = self._compute_group_plan(groups, i, actual_cursor, nominal_timeline_end)
+            placed_s = plan.start_ms
+            grp.placed_start_ms = placed_s
+            grp.borrowed_early_ms = plan.borrowed_early_ms
+            grp.atempo_factor = round(plan.speed, 4)
+            if plan.tail_emergency:
+                warnings.append(f"group {grp.group_id} requires emergency tail tempo above comfort ceiling")
 
-            earliest_s = max(actual_cursor, max(0, nom_s - max_early_ms))
-            placed_s = max(actual_cursor, nom_s)
-            if grp.trimmed_duration_ms > max(0, nom_e - nom_s) and earliest_s < nom_s:
-                borrow = min(nom_s - earliest_s, grp.trimmed_duration_ms - (nom_e - nom_s))
-                placed_s = nom_s - borrow
-
-            # Reserve inter-sentence breath without causing snowballing drift on back-to-back cues
-            source_pause = max(0, next_nom_s - nom_e)
-            req_gap = (
-                breath_gap_ms
-                if source_pause >= breath_gap_ms
-                else (tight_gap_ms if i < n - 1 else 0)
-            )
-            if (
-                i < n - 1
-                and grp.segments[-1].source_text
-                and not _source_sentence_ends(grp.segments[-1])
-                and self._same_voice_identity(grp.segments[-1], groups[i + 1].segments[0])
-                and source_pause < 350
-            ):
-                req_gap = 25
-
-            if self.config.fit_mode == "none" or nom_e <= nom_s:
-                factor = 1.0
-            else:
-                if i == n - 1:
-                    natural_end = nominal_timeline_end
-                    hard_ceil = nominal_timeline_end
-                else:
-                    natural_end = max(placed_s + 100, next_nom_s - req_gap)
-                    hard_ceil = min(
-                        nominal_timeline_end - 80,
-                        max(natural_end, nom_e + max_push_ms - req_gap),
-                    )
-                avail_natural = max(100, natural_end - placed_s)
-                avail_push = max(avail_natural, hard_ceil - placed_s)
-
-                if grp.trimmed_duration_ms <= avail_natural:
-                    factor = 1.0
-                else:
-                    comfort_cap = min(1.22, self.config.max_speed)
-                    req_natural = grp.trimmed_duration_ms / avail_natural
-                    if req_natural <= comfort_cap:
-                        factor = req_natural
-                    else:
-                        req_push = grp.trimmed_duration_ms / avail_push
-                        factor = min(self.config.max_speed, max(comfort_cap, req_push))
-
-            grp.placed_start_ms = int(placed_s)
-            grp.speed_factor = round(factor, 4)
-
-            if self.config.fit_mode == "none" or abs(grp.speed_factor - 1.0) < 0.005:
-                grp.speed_factor = 1.0
+            deadzone_fits = placed_s + grp.trimmed_duration_ms <= plan.hard_end_ms
+            if self.config.fit_mode == "none" or (abs(grp.atempo_factor - 1.0) < 0.015 and deadzone_fits):
+                grp.atempo_factor = 1.0
                 grp.fitted_path = grp.trimmed_path
             else:
                 fit_hash = hashlib.sha256(
-                    f"{grp.trimmed_path}|{grp.speed_factor:.4f}".encode("utf-8")
+                    f"{grp.trimmed_path}|{grp.atempo_factor:.4f}".encode("utf-8")
                 ).hexdigest()[:12]
                 fit_path = work / f"fit_{grp.group_id:04d}_{fit_hash}.wav"
-                change_tempo(grp.trimmed_path, str(fit_path), grp.speed_factor)
+                change_tempo(grp.trimmed_path, str(fit_path), grp.atempo_factor)
                 grp.fitted_path = str(fit_path)
 
             grp.fitted_duration_ms = get_audio_duration_ms(grp.fitted_path)
@@ -609,21 +734,35 @@ class DubbingPipeline:
                 i == n - 1
                 and self.config.fit_mode == "tempo"
                 and placed_s + grp.fitted_duration_ms > nominal_timeline_end
-                and grp.speed_factor < self.config.max_speed
             ):
                 needed = min(
-                    self.config.max_speed,
-                    grp.trimmed_duration_ms / max(80, nominal_timeline_end - placed_s - 15),
+                    max(2.0, self.config.max_speed),
+                    max(grp.atempo_factor + 0.01, grp.trimmed_duration_ms / max(1, nominal_timeline_end - placed_s - 25)),
                 )
-                grp.speed_factor = round(needed, 4)
+                grp.atempo_factor = round(needed, 4)
                 fit_path = work / f"fit_{grp.group_id:04d}_endguard.wav"
-                change_tempo(grp.trimmed_path, str(fit_path), grp.speed_factor)
+                change_tempo(grp.trimmed_path, str(fit_path), grp.atempo_factor)
                 grp.fitted_path = str(fit_path)
                 grp.fitted_duration_ms = get_audio_duration_ms(grp.fitted_path)
+                if grp.atempo_factor > self.config.max_speed and not plan.tail_emergency:
+                    warnings.append(f"group {grp.group_id} requires emergency tail tempo above comfort ceiling")
+                if placed_s + grp.fitted_duration_ms > nominal_timeline_end:
+                    raise ValueError(f"group {grp.group_id} cannot fit the final timeline without truncation at the emergency speed ceiling")
 
             grp.actual_start_ms = int(placed_s)
             grp.actual_end_ms = grp.actual_start_ms + grp.fitted_duration_ms
-            actual_cursor = grp.actual_end_ms + (req_gap if i < n - 1 else 0)
+            actual_cursor = grp.actual_end_ms + plan.gap_ms
+            grp.speed_factor = grp.atempo_factor
+            if not grp.initial_trimmed_duration_ms:
+                grp.initial_trimmed_duration_ms = grp.trimmed_duration_ms
+            grp.effective_speed_factor = round(grp.initial_trimmed_duration_ms / max(1, grp.fitted_duration_ms), 4)
+            grp.speed_method = "+".join(
+                method for enabled, method in (
+                    (grp.native_speed_factor > 1.0, "native_rate"),
+                    (grp.atempo_factor > 1.0, "atempo"),
+                ) if enabled
+            ) or "none"
+            grp.borrowed_push_ms = max(0, grp.actual_end_ms - plan.natural_end_ms)
 
             overflow_ms = grp.actual_end_ms - grp.end_ms
             if overflow_ms > max(80, self.config.max_shift_ms):
@@ -717,7 +856,7 @@ class DubbingPipeline:
     def _raw_ms_to_final(grp: _PhraseGroup, raw_ms: float) -> int:
         placed_s = grp.actual_start_ms
         actual_e = grp.actual_end_ms
-        speed = max(0.1, grp.speed_factor)
+        speed = max(0.1, grp.atempo_factor)
         mapped = placed_s + max(0.0, raw_ms - grp.trim_start_ms) / speed
         return int(round(min(actual_e, max(placed_s, mapped))))
 
@@ -733,7 +872,7 @@ class DubbingPipeline:
             seg.fitted_path = grp.fitted_path
             seg.synthesized_duration_ms = grp.raw_duration_ms
             seg.fitted_duration_ms = grp.fitted_duration_ms
-            seg.speed_factor = grp.speed_factor
+            seg.speed_factor = grp.effective_speed_factor
             seg.warning = grp.warning
 
         if len(grp.segments) == 1:
@@ -1119,7 +1258,7 @@ class DubbingPipeline:
         self._clone_digest_cache[clone_audio_path] = digest
         return digest
 
-    def _raw_cache_key(self, text: str, segment: DubbingSegment) -> str:
+    def _raw_cache_key(self, text: str, segment: DubbingSegment, speed: Optional[float] = None) -> str:
         """Content-addressed raw synthesis identity (index-independent, full synthesis params)."""
         payload = {
             "v": "tts_raw_v2",
@@ -1136,6 +1275,8 @@ class DubbingPipeline:
             "text": text,
         }
         raw_str = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if speed is not None and abs(speed - self.config.speed) >= 1e-4:
+            raw_str += f"|speed={speed:.3f}"
         return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
@@ -1155,6 +1296,7 @@ class DubbingPipeline:
         warnings: list[str],
         display_cue_count: Optional[int] = None,
         display_timing_sources: Optional[dict[str, int]] = None,
+        native_stats: Optional[dict[str, Any]] = None,
     ) -> None:
         payload = {
             "provider": self.config.provider,
@@ -1163,6 +1305,9 @@ class DubbingPipeline:
             "speed": self.config.speed,
             "fit_mode": self.config.fit_mode,
             "max_speed": self.config.max_speed,
+            "max_early_borrow_ms": self.config.max_early_borrow_ms,
+            "max_lookahead_push_ms": self.config.max_lookahead_push_ms,
+            "native_resynthesis_stats": native_stats or {},
             "merge_phrases": self.config.merge_phrases,
             "trim_silence": self.config.trim_silence,
             "group_count": len(groups),
@@ -1193,6 +1338,13 @@ class DubbingPipeline:
                     "trimmed_duration_ms": grp.trimmed_duration_ms,
                     "fitted_duration_ms": grp.fitted_duration_ms,
                     "speed_factor": round(grp.speed_factor, 4),
+                    "initial_trimmed_duration_ms": grp.initial_trimmed_duration_ms,
+                    "native_speed_factor": grp.native_speed_factor,
+                    "atempo_factor": grp.atempo_factor,
+                    "effective_speed_factor": grp.effective_speed_factor,
+                    "speed_method": grp.speed_method,
+                    "borrowed_early_ms": grp.borrowed_early_ms,
+                    "borrowed_push_ms": grp.borrowed_push_ms,
                     "word_boundary_count": len(grp.word_boundaries),
                     "warning": grp.warning,
                 }
@@ -1215,6 +1367,10 @@ class DubbingPipeline:
                     "synthesized_duration_ms": seg.synthesized_duration_ms,
                     "fitted_duration_ms": seg.fitted_duration_ms,
                     "speed_factor": round(seg.speed_factor, 4),
+                    "atempo_factor": groups[seg.group_id - 1].atempo_factor,
+                    "native_speed_factor": groups[seg.group_id - 1].native_speed_factor,
+                    "effective_speed_factor": groups[seg.group_id - 1].effective_speed_factor,
+                    "speed_method": groups[seg.group_id - 1].speed_method,
                     "warning": seg.warning,
                 }
                 for seg in segments

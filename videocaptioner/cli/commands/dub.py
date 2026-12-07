@@ -142,6 +142,9 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         dubbed_audio_volume=float(get(config, "dubbing.dubbed_audio_volume", 1.0)),
         speaker_profiles=speaker_profiles,
         display_max_cjk=int(get(config, "dubbing.display_max_cjk", 24)),
+        max_early_borrow_ms=int(get(config, "dubbing.max_early_borrow_ms", 450)),
+        max_lookahead_push_ms=int(get(config, "dubbing.max_lookahead_push_ms", 650)),
+        native_rate_resynthesis=bool(get(config, "dubbing.native_rate_resynthesis", True)),
     )
 
 
@@ -192,7 +195,7 @@ def _resolve_provider(value: str) -> DubbingProvider:
 def _resolve_timing(config: dict) -> tuple[FitMode, float]:
     timing = get(config, "dubbing.timing", "balanced")
     explicit_fit = get(config, "dubbing.fit_mode", None)
-    explicit_max_speed = float(get(config, "dubbing.max_speed", 2.0))
+    explicit_max_speed = float(get(config, "dubbing.max_speed", 1.40))
     if timing == "none":
         return "none", explicit_max_speed
     fit_mode: FitMode = "tempo" if explicit_fit not in {"tempo", "none"} else explicit_fit

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from videocaptioner.core.speech import (
     EdgeTTSSpeechSynthesizer,
     SpeechProviderConfig,
@@ -74,3 +76,37 @@ def test_edge_tts_synthesizer_captures_word_boundaries_from_stream(tmp_path, mon
     assert result.word_boundaries[0] == {"text": "你好", "offset_ms": 100.0, "duration_ms": 250.0}
     assert result.word_boundaries[1] == {"text": "世界", "offset_ms": 360.0, "duration_ms": 300.0}
     assert result.provider_metadata["boundary_count"] == 2
+
+
+@pytest.mark.parametrize("request_speed,rate,speed", [(1.25, "+25%", 1.25), (None, "+20%", 1.2)])
+def test_edge_request_speed_overrides_default(tmp_path, monkeypatch, request_speed, rate, speed):
+    monkeypatch.setattr("videocaptioner.core.speech.providers.edge_tts.Communicate", FakeStreamingCommunicate)
+    provider = EdgeTTSSpeechSynthesizer(SpeechProviderConfig(provider="edge", api_key="", model="edge-tts", speed=1.2))
+    result = provider.synthesize(SynthesisRequest(text="你好世界", output_path=str(tmp_path / "rate.mp3"), speed=request_speed))
+    assert provider.supports_request_speed is True
+    assert FakeStreamingCommunicate.calls[-1]["rate"] == rate
+    assert result.provider_metadata["speed"] == speed
+    assert result.provider_metadata["rate"] == rate
+
+
+def test_siliconflow_request_speed_and_capabilities(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from videocaptioner.core.speech.providers import (
+        GeminiSpeechSynthesizer,
+        SiliconFlowSpeechSynthesizer,
+    )
+
+    provider = SiliconFlowSpeechSynthesizer(SpeechProviderConfig(provider="siliconflow", api_key="test", model="test", speed=1.1))
+    payloads = []
+
+    def fake_post(payload):
+        payloads.append(payload)
+        return SimpleNamespace(content=b"audio", headers={})
+
+    monkeypatch.setattr(provider, "_post_speech", fake_post)
+    for speed in (1.25, None):
+        provider.synthesize(SynthesisRequest(text="hello", output_path=str(tmp_path / "speech.mp3"), speed=speed))
+    assert [p["speed"] for p in payloads] == [1.25, 1.1]
+    assert provider.supports_request_speed is True
+    assert GeminiSpeechSynthesizer.supports_request_speed is False

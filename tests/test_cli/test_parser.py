@@ -18,6 +18,16 @@ def test_pacing_switch_is_hidden_and_overrides_config(command, capsys):
     assert "--no-pacing-hint" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("command", ["dub", "process"])
+def test_native_rate_switch_is_hidden_and_overrides_config(command, capsys):
+    parser = build_parser()
+    args = parser.parse_args([command, "input.srt", "--no-native-rate"])
+    assert _build_cli_overrides(args)["dubbing"]["native_rate_resynthesis"] is False
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, "--help"])
+    assert "--no-native-rate" not in capsys.readouterr().out
+
+
 class TestMainParser:
     def test_no_args_tries_gui(self, monkeypatch):
         # No args: tries to launch GUI. Mock GUI import to avoid opening it in tests.

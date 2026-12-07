@@ -354,6 +354,7 @@ def _build_dub_parser(subparsers) -> None:
 
     _add_hidden_llm_options(p)
     p.set_defaults(func=_run_dub)
+    p.add_argument("--no-native-rate", action="store_true", help=argparse.SUPPRESS)
 
 
 def _build_process_parser(subparsers) -> None:
@@ -445,6 +446,7 @@ def _build_process_parser(subparsers) -> None:
     _add_style_options(p)
 
     p.set_defaults(func=_run_process)
+    p.add_argument("--no-native-rate", action="store_true", help=argparse.SUPPRESS)
 
 
 def _build_style_parser(subparsers) -> None:
@@ -663,6 +665,8 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
         _set("synthesize.no_hwaccel", True)
 
     # Dubbing
+    if getattr(args, "no_native_rate", False):
+        _set("dubbing.native_rate_resynthesis", False)
     _set("dubbing.preset", getattr(args, "dub_preset", None))
     _set("dubbing.provider", getattr(args, "provider", None) or getattr(args, "dub_provider", None))
     _set("dubbing.api_key", getattr(args, "tts_api_key", None))

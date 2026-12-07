@@ -22,6 +22,21 @@ def test_default_dubbing_uses_keyless_edge_tts():
     assert DEFAULTS["dubbing"]["api_key"] == ""
     assert DEFAULTS["dubbing"]["voice"] == "zh-CN-XiaoxiaoNeural"
     assert DEFAULTS["dubbing"]["display_max_cjk"] == 24
+    assert DEFAULTS["dubbing"]["max_speed"] == 1.40
+    assert DEFAULTS["dubbing"]["max_early_borrow_ms"] == 450
+    assert DEFAULTS["dubbing"]["max_lookahead_push_ms"] == 650
+    assert DEFAULTS["dubbing"]["native_rate_resynthesis"] is True
+
+
+@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 2.0), ("natural", 1.25)])
+def test_pacing_timing_config_defaults(timing, expected):
+    from videocaptioner.cli.commands.dub import _build_dubbing_config
+
+    cfg = _build_dubbing_config(build_config(cli_overrides={"dubbing": {"timing": timing}}), {})
+    assert cfg.max_speed == expected
+    assert cfg.max_early_borrow_ms == 450
+    assert cfg.max_lookahead_push_ms == 650
+    assert cfg.native_rate_resynthesis is True
 
 
 def test_v13_subtitle_and_translate_defaults():

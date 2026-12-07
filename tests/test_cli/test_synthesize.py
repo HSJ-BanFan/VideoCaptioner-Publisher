@@ -1,10 +1,9 @@
-import pytest
 from argparse import Namespace
-from pathlib import Path
 from unittest.mock import MagicMock
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli.commands import synthesize
+
 
 def _args(video, subtitle, output, no_hwaccel=False):
     return Namespace(

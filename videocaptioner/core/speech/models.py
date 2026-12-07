@@ -34,6 +34,7 @@ class SynthesisRequest:
     style_prompt: Optional[str] = None
     clone_audio_path: Optional[str] = None
     clone_audio_text: Optional[str] = None
+    speed: Optional[float] = None
 
 
 @dataclass

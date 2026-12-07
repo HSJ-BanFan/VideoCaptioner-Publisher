@@ -1,7 +1,9 @@
+import hashlib
 import json
 import re
 from pathlib import Path
 
+import pytest
 from pydub import AudioSegment
 from pydub.generators import Sine
 
@@ -15,6 +17,208 @@ from videocaptioner.core.dubbing.pipeline import (
     _PhraseGroup,
 )
 from videocaptioner.core.speech import SynthesisResult
+
+
+def _pacing_group(index, start, end, trimmed):
+    seg = DubbingSegment(index, start, end, "你好。", source_text="Hello.")
+    return _PhraseGroup(index, [seg], seg.text, [(0, len(seg.text))], start, end,
+                        trimmed_duration_ms=trimmed, initial_trimmed_duration_ms=trimmed,
+                        trimmed_path=f"group_{index}.wav")
+
+
+def _arithmetic_audio(monkeypatch, groups):
+    durations = {g.trimmed_path: g.trimmed_duration_ms for g in groups}
+
+    def fit(source, output, speed):
+        durations[output] = round(durations[source] / speed)
+
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.change_tempo", fit)
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.get_audio_duration_ms", lambda path: durations[path])
+
+
+def test_bounded_early_borrow_uses_idle_time_and_preserves_gap(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1000, 1000), _pacing_group(2, 1734, 2094, 1110), _pacing_group(3, 2400, 5000, 1500)]
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert groups[1].borrowed_early_ms == 450
+    assert groups[1].atempo_factor < 1.40
+    assert all(a.actual_end_ms <= b.actual_start_ms for a, b in zip(groups, groups[1:]))
+
+
+def test_lookahead_borrows_slack_without_fast_neighbor_or_tail(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1100, 2200), _pacing_group(2, 1100, 4000, 1000)]
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert 0 < groups[0].borrowed_push_ms <= 650
+    assert groups[0].atempo_factor <= 1.4
+    assert groups[1].atempo_factor == 1.0
+    assert groups[0].actual_end_ms <= groups[1].actual_start_ms
+    assert groups[-1].actual_end_ms <= 4000
+    assert groups[0].fitted_duration_ms == round(2200 / groups[0].atempo_factor)
+
+
+def test_no_slack_pressure_retains_push_reservation(tmp_path, monkeypatch):
+    groups = [_pacing_group(i + 1, i * 1100, (i + 1) * 1100, 1300) for i in range(6)]
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert all(g.atempo_factor <= 1.4 for g in groups)
+    assert all(g.borrowed_push_ms <= 220 for g in groups)
+    assert all(a.actual_end_ms <= b.actual_start_ms for a, b in zip(groups, groups[1:]))
+    assert groups[-1].actual_end_ms <= 6600
+
+
+def test_final_group_emergency_is_bounded_and_cannot_overflow(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1000, 1800)]
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert 1.4 < groups[0].atempo_factor <= 2.0
+    assert groups[0].actual_end_ms <= 1000
+    assert any("emergency tail" in w for w in warnings)
+
+
+def test_impossible_tail_fails_without_truncating_audio(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1000, 4000)]
+    _arithmetic_audio(monkeypatch, groups)
+    with pytest.raises(ValueError, match="without truncation"):
+        DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))._schedule_and_fit_groups(groups, tmp_path)
+
+
+def test_residual_deadzone_skips_atempo_when_borrowing_absorbs_rounding(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1000, 1040), _pacing_group(2, 1090, 3000, 500)]
+    _arithmetic_audio(monkeypatch, groups)
+    DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))._schedule_and_fit_groups(groups, tmp_path)
+    assert groups[0].atempo_factor == 1.0
+    assert groups[0].fitted_path == groups[0].trimmed_path
+
+
+class NativeRateSynthesizer:
+    supports_request_speed = True
+
+    def __init__(self, initial=5000, native=3500, failure=False):
+        self.initial = initial
+        self.native = native
+        self.failure = failure
+        self.calls = []
+
+    def synthesize(self, request):
+        self.calls.append(request)
+        if request.speed is not None and self.failure:
+            raise RuntimeError("native unavailable")
+        duration = self.initial if request.speed is None else self.native
+        Sine(240).to_audio_segment(duration=duration).export(request.output_path, format="wav")
+        split = request.text.index("，") + 1 if "，" in request.text else 0
+        offset = 2700 if request.speed is None else 1800
+        boundaries = [{"text": ch, "offset_ms": (i * 30 if i < split else offset + (i - split) * 30), "duration_ms": 30}
+                      for i, ch in enumerate(request.text) if ch not in "，。"]
+        return SynthesisResult(request.output_path, "fake", "wav", {}, boundaries)
+
+
+@pytest.mark.parametrize("slot,method", [(4000, "native_rate"), (3000, "native_rate+atempo")])
+def test_native_word_boundaries_use_only_residual_atempo(tmp_path, monkeypatch, slot, method):
+    text = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
+    synth = NativeRateSynthesizer()
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
+    srt = tmp_path / "in.srt"
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:0{slot // 1000},000\n{text}\n", encoding="utf-8")
+    out = tmp_path / "dub.wav"
+    result = DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False)).run(str(srt), str(out))
+    report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    grp = report["groups"][0]
+    assert len(synth.calls) == 2
+    assert synth.calls[0].speed is None and synth.calls[1].speed >= 1.15
+    assert grp["speed_method"] == method
+    assert grp["initial_trimmed_duration_ms"] == 5000
+    assert grp["trimmed_duration_ms"] == 3500
+    assert grp["effective_speed_factor"] == round(5000 / grp["fitted_duration_ms"], 4)
+    assert grp["speed_factor"] == grp["atempo_factor"]
+    assert result.segments[0].speed_factor == grp["effective_speed_factor"]
+    assert report["segments"][0]["native_speed_factor"] == grp["native_speed_factor"]
+    assert report["native_resynthesis_stats"]["accepted"] == 1
+    cues = _parse_srt_cues(out.with_suffix(".srt"))
+    assert cues[1][0] == round(1800 / grp["atempo_factor"])
+    assert cues[1][0] != round(1800 / grp["effective_speed_factor"])
+    assert grp["actual_end_ms"] <= slot
+
+
+@pytest.mark.parametrize("failure,native", [(True, 3500), (False, 5000), (False, 4850)])
+def test_native_failure_and_insufficient_shortening_are_nonfatal(tmp_path, monkeypatch, failure, native):
+    synth = NativeRateSynthesizer(initial=2500, native=native / 2, failure=failure)
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
+    srt = tmp_path / "in.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n你好。\n", encoding="utf-8")
+    out = tmp_path / "dub.wav"
+    DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False)).run(str(srt), str(out))
+    report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    assert len(synth.calls) == 2
+    assert report["native_resynthesis_stats"]["fallback_to_atempo"] == 1
+    assert report["groups"][0]["native_speed_factor"] == 1.0
+    assert report["groups"][0]["speed_method"] == "atempo"
+
+
+@pytest.mark.parametrize("enabled,fit,supported", [(False, "tempo", True), (True, "none", True), (True, "tempo", False), (True, "tempo", True)])
+def test_native_skips_disabled_unsupported_and_low_speed(tmp_path, monkeypatch, enabled, fit, supported):
+    synth = NativeRateSynthesizer(initial=1000)
+    synth.supports_request_speed = supported
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
+    srt = tmp_path / "in.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:03,000\n你好。\n", encoding="utf-8")
+    DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False, fit_mode=fit, native_rate_resynthesis=enabled)).run(str(srt), str(tmp_path / "dub.wav"))
+    assert len(synth.calls) == 1
+
+
+def test_native_raw_cache_keeps_original_hash_and_separates_request_rate():
+    config = DubbingConfig("edge", "", "", "edge-tts", voice="voice")
+    pipeline = DubbingPipeline(config)
+    seg = DubbingSegment(1, 0, 1000, "text")
+    payload = {"v": "tts_raw_v2", "provider": "edge", "model": "edge-tts", "voice": "voice", "speed": 1.0,
+               "gain": 0.0, "format": "mp3", "sample_rate": 32000, "style_prompt": "", "clone_digest": "", "clone_text": "", "text": "text"}
+    expected = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    assert pipeline._raw_cache_key("text", seg) == expected
+    assert pipeline._raw_cache_key("text", seg, speed=1.0) == expected
+    assert pipeline._raw_cache_key("text", seg, speed=1.25) != expected
+
+
+@pytest.mark.parametrize("initial,extra", [(2299, 0), (2300, 1)])
+def test_native_candidate_threshold_and_cached_rate_reuse(tmp_path, monkeypatch, initial, extra):
+    synth = NativeRateSynthesizer(initial=initial, native=1700)
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
+    srt = tmp_path / "in.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n你好。\n", encoding="utf-8")
+    cfg = DubbingConfig("gemini", "test", "", "test", trim_silence=False)
+    pipeline = DubbingPipeline(cfg)
+    for index in range(2):
+        pipeline.run(str(srt), str(tmp_path / f"dub{index}.wav"), work_dir=str(tmp_path / "shared"))
+    assert len(synth.calls) == 1 + extra
+    report = json.loads((tmp_path / "dub1.dubbing.json").read_text(encoding="utf-8"))
+    assert report["native_resynthesis_stats"]["candidates"] == extra
+    assert report["native_resynthesis_stats"]["cache_hits"] == extra
+    assert report["native_resynthesis_stats"]["synthesis_requests"] == 0
+
+
+def test_native_resynthesis_uses_concurrent_single_pass(tmp_path, monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(2)
+    calls = []
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", tts_workers=2))
+    groups = [_pacing_group(1, 0, 1000, 1500), _pacing_group(2, 1000, 3000, 2600)]
+    groups[1].tts_text = "再见。"
+
+    def synthesize(grp, work, speed):
+        from dataclasses import replace
+
+        calls.append((grp.group_id, speed))
+        barrier.wait(timeout=5)
+        return replace(grp, trimmed_duration_ms=round(grp.trimmed_duration_ms / speed))
+
+    monkeypatch.setattr(pipeline, "_synthesize_and_trim_group_at_speed", synthesize)
+    stats = pipeline._apply_native_rate_resynthesis(groups, tmp_path)
+    assert stats["accepted"] == 2
+    assert sorted(gid for gid, speed in calls) == [1, 2]
 
 
 class FakeSynthesizer:
@@ -154,7 +358,7 @@ def test_dubbing_pipeline_uses_configured_workers(tmp_path, monkeypatch):
 
 
 def test_no_duration_retry_and_index_independent_raw_cache(tmp_path, monkeypatch):
-    """Short window (480ms) with long raw audio must synthesize ONCE (never 3x retry) and reuse cache across index shifts."""
+    """A short but feasible tail must synthesize once and reuse cache across index shifts."""
     synth = PaddedToneSynthesizer(speech_ms_per_char=200)
     monkeypatch.setattr(
         "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
@@ -162,7 +366,7 @@ def test_no_duration_retry_and_index_independent_raw_cache(tmp_path, monkeypatch
     )
 
     srt1 = tmp_path / "short.srt"
-    srt1.write_text("1\n00:00:00,000 --> 00:00:00,480\n换句话说。\n", encoding="utf-8")
+    srt1.write_text("1\n00:00:00,000 --> 00:00:00,680\n换句话说。\n", encoding="utf-8")
 
     cfg = DubbingConfig(
         provider="gemini",
