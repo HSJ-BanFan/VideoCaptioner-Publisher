@@ -157,3 +157,48 @@ Open `work-dir/e2e-F3lL98Pj90o-v132-full-20261207/compare.html` directly. Its th
 Chrome loaded all three 908.614s videos with no decoder error. It preserved 129.5s through all three switches and reached all six requested jump times. The full-run caption track contains 361 loaded cues. The final browser console was empty, and the screenshot was visually inspected. An earlier HTTP-only test used a server without byte ranges, which made seeking fail; that failed observation is retained. Direct local-file playback and the final caption implementation passed. This browser verification establishes playback and controls, not listening quality.
 
 The retained live script pins the runtime commit and refuses existing output directories. Reproduction requires a new named output directory and the pinned runtime, without deleting or reusing a historical run. The comparison generator and audit scripts are retained with Test B.
+
+## P1 and P2 fix addendum, 2026-12-07
+
+Commit `563e2ba1065ce1886a529cba83fc9641ef7ab19f` fixes total-speed stacking and the nominal-overflow warning threshold. Phase C now deducts the native shortening already achieved, measured as initial trimmed duration / refreshed trimmed duration, from both its maximum and comfort budgets. The configured native rate is the fallback when duration evidence is unavailable. Phase B's 197 raw-audio dry-run plans are unchanged. `_GroupPlan.effective_push_ms` now supplies the warning threshold. The final-group emergency tail guard and WordBoundary coordinate mapping remain intact.
+
+Failing-before regressions reproduced `1.2065 <= 1.02` failing, effective speed `1.675x`, and a false warning for a legitimate 585ms push. Four cases failed and two passed before the fix. All **40 pipeline tests** and the complete **291-test offline suite** pass afterward. Ruff passes over the Section 6.2 paths; Pyright reports **0 errors, 0 warnings**. `tests/test_translate/test_p0_contracts.py` still has zero diff. The six new cases cover measured native speed, fallback rate, dense native groups, and legitimate versus excessive push warnings. Logs are retained under the new run's `offline/` directory.
+
+One fresh cold-cache dubbing run uses Test B's exact frozen JSON, with SHA-256 `8854ccbe3f31925718977368e52ec03cb751c4cedee92d867863c471fac3151e`, Yunxi, six workers, audio replace, native rate enabled, and `max_speed=1.40`. It makes **0 LLM calls and consumes 0 LLM tokens**. Its directory is `work-dir/e2e-F3lL98Pj90o-v132-fix-20261207`. There are 197 groups, and all 49 native candidates are accepted with zero fallbacks and zero native cache hits. The native phase takes 16.8361s, included in 138.261s dubbing. Soft mux takes 0.606s; production totals 138.866s. WAV and full-MP4 decode take 0.174s and 95.006s. Wall time through hashes, production, decoding, and report is 244.705s. This is one observation, with 12 logical processors and a 24.6% pre-run CPU sample, without a statistical timing claim.
+
+| Metric | Frozen Test B before | Test B-fix |
+| --- | ---: | ---: |
+| atempo P50 / P90 / P95 / max | 1.0000 / 1.12392 / 1.15868 / 1.2200 | 1.0000 / 1.04924 / 1.11384 / 1.1611 |
+| Effective P50 / P90 / P95 / max | 1.0000 / 1.28854 / 1.40568 / 1.6659 | 1.0000 / 1.21700 / 1.26712 / 1.3994 |
+| atempo counts >1.40 / >1.45 / >=1.50 / ==2.00 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Effective counts >1.40 / >1.45 / >=1.50 / ==2.00 | 11 / 6 / 5 / 0 | 0 / 0 / 0 / 0 |
+| Signed onset drift min / median / P90 / max | -450 / 0 / 54.4 / 205ms | -450 / 0 / 229.4 / 660ms |
+| Absolute onset drift P90 | 343ms | 450ms |
+| Onsets more than 1 second late | 0 | 0 |
+| Audio overlaps / subtitle overlaps / tail overflow | 0 / 0 / 0ms | 0 / 0 / 0ms |
+| WAV / full MP4 `ffmpeg -xerror` exit | 0 / 0 | 0 / 0 |
+| AAC bitrate | 162.550kbps | 163.417kbps |
+| Nominal-window warnings | 0 | 1 legitimate warning |
+
+The eight exact comparisons below use unchanged group text and source starts. Factor order is **native / atempo / effective**. Drift is actual group start minus source group start.
+
+| Group and source start | Test B factors | Test B-fix factors | Onset drift before / after |
+| --- | --- | --- | ---: |
+| G158, 736.920s | 1.4000 / 1.2065 / 1.6659 | 1.4000 / 1.0084 / 1.3992 | 0 / 0ms |
+| G33, 150.000s | 1.4000 / 1.1965 / 1.6313 | 1.4000 / 1.0000 / 1.3775 | -309 / -309ms |
+| G162, 753.120s | 1.3485 / 1.1924 / 1.5960 | 1.3485 / 1.0211 / 1.3659 | 16 / 210ms |
+| G194, 900.160s | 1.2768 / 1.2200 / 1.5168 | 1.2768 / 1.0721 / 1.3437 | 10 / 304ms |
+| G196, 905.960s | 1.2200 / 1.1163 / 1.3340 | 1.2200 / 1.0000 / 1.2065 | -282 / 173ms |
+| G28, 129.160s | 1.2200 / 1.0000 / 1.1981 | 1.2200 / 1.0183 / 1.2050 | 3 / 236ms |
+| G96, 436.680s | 1.1544 / 1.1791 / 1.2857 | 1.1544 / 1.0744 / 1.2000 | -68 / -68ms |
+| G20, 99.200s | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | -396 / -396ms |
+
+All groups are below 1.40x effective in this observation. Capping the residual budget trades some alignment for comfort; maximum late onset increases to **660ms**, with no multi-second drift. The one retained warning is G158, whose nominal overflow is **482ms** against an effective push budget of **406ms**. Its audio end crosses the computed hard end by 141ms, and the next group starts 547ms late. The planner preserves the speed ceiling and emits the warning rather than hiding that local budget overrun. `borrowed_push_ms`, measured relative to the natural end, peaks at 660ms; it is distinct from overflow relative to the group's nominal end.
+
+The existing short cue `在这儿` changes from 378ms to **405ms**, still below 450ms. Subjective listening and mixed-language pronunciation remain unverified. Different cold TTS calls can vary slightly, and a requested native rate can overshoot its measured shortening target; no such effective-cap overshoot occurred here. An emergency final-group fit can still exceed the comfort ceiling when required to preserve zero truncation and zero tail overflow.
+
+Both the compressed AV1 bytes and video packet PTS/DTS/duration/size sequence match the input. Segment text remains identical to the frozen translation. All **5,722 historical files**, including Test A and Test B, retain their hashes, sizes, modification times, and file set. The final WAV duration is 908614ms; the last sample above the documented amplitude threshold is at 908093ms. The checked audio ends before the source tail.
+
+The new `report.json` includes complete before/after distributions and all eight group records. `plan-audit.json` reconstructs every final plan from retained durations and proves the warning uses its effective push threshold. The runner, comparison generator, browser probe, manifests, production logs, and offline checks are retained in the new directory.
+
+Open `work-dir/e2e-F3lL98Pj90o-v132-fix-20261207/compare.html` to compare `c0f5b07`, Test B at `64b5f84`, and Test B-fix at `563e2ba`. Chrome preserved 129.5s across all three switches, reached the seven requested jumps at 0:00, 2:09, 2:30, 6:20, 12:16, 12:33, and 15:00, loaded 361 caption cues, and reported no decoder or console errors. The screenshot was visually inspected. No prior experiment directory was modified, and no push, merge, or publication occurred.
