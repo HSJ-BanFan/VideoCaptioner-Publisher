@@ -6,7 +6,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlparse, urlunparse
 
 import openai
@@ -110,6 +110,79 @@ def get_active_llm_budget() -> Optional[LLMBudget]:
     return _active_budget.get()
 
 
+@dataclass(frozen=True)
+class _LLMAttemptGuard:
+    """ContextVar-scoped guard/observer bound to real SDK HTTP dispatch attempts."""
+
+    acquire_attempt: Callable[[], Optional[float]]
+    release_attempt: Optional[Callable[[], None]] = None
+    check_wait: Optional[Callable[[float], None]] = None
+
+
+_active_attempt_guards: contextvars.ContextVar[Tuple[_LLMAttemptGuard, ...]] = (
+    contextvars.ContextVar("llm_active_attempt_guards", default=())
+)
+
+
+@contextmanager
+def llm_http_attempt_guard(
+    acquire_attempt: Callable[[], Optional[float]],
+    *,
+    release_attempt: Optional[Callable[[], None]] = None,
+    check_wait: Optional[Callable[[float], None]] = None,
+) -> Iterator[None]:
+    """Register a ContextVar-scoped guard invoked before every real SDK HTTP dispatch.
+
+    Never invoked on `call_llm()` cache hits. Invoked before the primary request,
+    temperature-compatibility retry, and every rate-limit retry inside `_call_llm_api()`.
+    """
+    guard = _LLMAttemptGuard(
+        acquire_attempt=acquire_attempt,
+        release_attempt=release_attempt,
+        check_wait=check_wait,
+    )
+    current = _active_attempt_guards.get()
+    token = _active_attempt_guards.set((*current, guard))
+    try:
+        yield
+    finally:
+        _active_attempt_guards.reset(token)
+
+
+def _default_request_timeout() -> float:
+    return float(
+        os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT_S))
+    )
+
+
+def _acquire_http_attempt(
+    budget: Optional[LLMBudget],
+    guards: Tuple[_LLMAttemptGuard, ...],
+) -> float:
+    """Reserve one real SDK HTTP attempt across active guards and shared budget.
+
+    Rolls back already-acquired guards if a later guard or the shared budget rejects
+    the attempt so counters never drift ahead of dispatched HTTP requests.
+    """
+    acquired: List[_LLMAttemptGuard] = []
+    bounded_timeout = _default_request_timeout()
+    try:
+        for guard in guards:
+            guard_timeout = guard.acquire_attempt()
+            acquired.append(guard)
+            if guard_timeout is not None:
+                bounded_timeout = min(bounded_timeout, max(1.0, guard_timeout))
+        if budget is not None:
+            budget_timeout = budget.acquire_attempt()
+            bounded_timeout = min(bounded_timeout, budget_timeout)
+        return bounded_timeout
+    except Exception:
+        for guard in reversed(acquired):
+            if guard.release_attempt is not None:
+                guard.release_attempt()
+        raise
+
+
 def normalize_base_url(base_url: str) -> str:
     """Normalize API base URL by ensuring /v1 suffix when needed."""
     url = base_url.strip()
@@ -197,19 +270,14 @@ def _call_llm_api(
 ) -> Any:
     """Invoke LLM API with shared budget enforcement, bounded rate-limit retry, and parameter compatibility."""
     budget = _active_budget.get()
+    guards = _active_attempt_guards.get()
     max_rl_attempts = int(
         os.getenv("VIDEOCAPTIONER_LLM_RATE_LIMIT_ATTEMPTS", str(DEFAULT_RATE_LIMIT_ATTEMPTS))
     )
     endpoint_url = _current_endpoint_url()
 
     for rl_attempt in range(max(1, max_rl_attempts)):
-        timeout_s = (
-            budget.acquire_attempt()
-            if budget is not None
-            else float(
-                os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT_S))
-            )
-        )
+        timeout_s = _acquire_http_attempt(budget, guards)
         client = get_llm_client()
         compat_key = (endpoint_url, model)
         with _compat_lock:
@@ -237,10 +305,8 @@ def _call_llm_api(
                     logger.info(
                         f"Endpoint rejected temperature for model '{model}'; retrying without temperature."
                     )
-                    # Retry once without temperature (counts against shared budget if active)
-                    retry_timeout = (
-                        budget.acquire_attempt() if budget is not None else timeout_s
-                    )
+                    # Retry once without temperature (counts against shared budget & HTTP guards)
+                    retry_timeout = _acquire_http_attempt(budget, guards)
                     req_kwargs.pop("temperature", None)
                     req_kwargs["timeout"] = retry_timeout
                     with bind_llm_call_id() as retry_call_id:
@@ -261,6 +327,9 @@ def _call_llm_api(
                 if rl_attempt >= max_rl_attempts - 1:
                     raise
                 backoff_s = min(30.0, 3.0 * (2**rl_attempt))
+                for guard in guards:
+                    if guard.check_wait is not None:
+                        guard.check_wait(backoff_s)
                 if budget is not None:
                     backoff_s = budget.record_wait(backoff_s)
                 logger.warning(

@@ -9,14 +9,19 @@ import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import json_repair
 import openai
 
 from videocaptioner.core.entities import SubtitleProcessData
-from videocaptioner.core.llm.client import call_llm
+from videocaptioner.core.llm.client import (
+    LLMBudgetExceededError,
+    call_llm,
+    llm_http_attempt_guard,
+)
 from videocaptioner.core.split.sentence_grouper import _extract_skeleton
 from videocaptioner.core.translate.glossary import (
     GlossaryEntry,
@@ -268,8 +273,19 @@ class EchoValidationResult:
     degraded_missing_echo: bool = False
 
 
+class RepairBudgetExceededError(LLMBudgetExceededError):
+    """Raised when the repair-local HTTP attempt limit or deadline is exhausted."""
+
+
 class RepairBudgetTracker:
-    """Thread-safe atomic budget tracker shared across Stage-1 and Stage-2 targeted repairs."""
+    """Thread-safe atomic budget tracker shared across Stage-1 and Stage-2 targeted repairs.
+
+    Tracks three distinct invariants separately:
+    - `reserved_ids` / `repaired_ids` capped by `max_unique_repairs`
+    - `logical_repair_calls`: logical `call_llm()` repair invocations (including cache hits)
+    - `http_attempts`: actual SDK HTTP dispatches recorded at `_call_llm_api()` boundary
+      (excludes cache hits; includes temperature-compatibility and rate-limit retries)
+    """
 
     def __init__(
         self,
@@ -287,6 +303,7 @@ class RepairBudgetTracker:
         self._lock = threading.Lock()
         self.reserved_ids: set[int] = set()
         self.repaired_ids: set[int] = set()
+        self.logical_repair_calls: int = 0
         self.http_attempts: int = 0
         self.skipped_over_budget: List[int] = []
 
@@ -294,11 +311,14 @@ class RepairBudgetTracker:
         if item_id not in self.skipped_over_budget:
             self.skipped_over_budget.append(item_id)
 
+    def _remaining_seconds_locked(self) -> Optional[float]:
+        if self.deadline_monotonic is None:
+            return None
+        return self.deadline_monotonic - time.monotonic()
+
     def _is_exhausted_locked(self) -> bool:
-        if (
-            self.deadline_monotonic is not None
-            and time.monotonic() >= self.deadline_monotonic
-        ):
+        rem = self._remaining_seconds_locked()
+        if rem is not None and rem <= 0:
             return True
         if (
             self.max_http_attempts is not None
@@ -306,6 +326,10 @@ class RepairBudgetTracker:
         ):
             return True
         return False
+
+    def is_skipped_over_budget(self, item_id: int) -> bool:
+        with self._lock:
+            return item_id in self.skipped_over_budget
 
     def remaining_item_budget(self) -> int:
         with self._lock:
@@ -327,8 +351,23 @@ class RepairBudgetTracker:
             self.reserved_ids.add(item_id)
             return True
 
+    def can_attempt_http(self, item_id: Optional[int] = None) -> bool:
+        """Non-mutating pre-check before starting a logical repair `call_llm()` call."""
+        with self._lock:
+            if self._is_exhausted_locked():
+                if item_id is not None:
+                    self._record_skipped_locked(item_id)
+                return False
+            return True
+
+    def record_logical_call(self) -> int:
+        """Increment the logical repair `call_llm()` counter."""
+        with self._lock:
+            self.logical_repair_calls += 1
+            return self.logical_repair_calls
+
     def try_consume_http_attempt(self, item_id: Optional[int] = None) -> bool:
-        """Atomically record one HTTP attempt before calling the LLM."""
+        """Atomically reserve one real SDK HTTP attempt."""
         with self._lock:
             if self._is_exhausted_locked():
                 if item_id is not None:
@@ -336,6 +375,54 @@ class RepairBudgetTracker:
                 return False
             self.http_attempts += 1
             return True
+
+    def release_http_attempt(self) -> None:
+        """Roll back one reserved HTTP attempt if an outer budget aborts dispatch."""
+        with self._lock:
+            if self.http_attempts > 0:
+                self.http_attempts -= 1
+
+    @contextmanager
+    def http_attempt_scope(self, item_id: Optional[int] = None) -> Iterator[None]:
+        """Bind this tracker to `_call_llm_api()` so every real SDK HTTP dispatch is counted and capped."""
+
+        def _acquire() -> Optional[float]:
+            with self._lock:
+                rem = self._remaining_seconds_locked()
+                if rem is not None and rem <= 0:
+                    if item_id is not None:
+                        self._record_skipped_locked(item_id)
+                    raise RepairBudgetExceededError(
+                        "Repair wall-clock deadline exceeded"
+                    )
+                if (
+                    self.max_http_attempts is not None
+                    and self.http_attempts >= self.max_http_attempts
+                ):
+                    if item_id is not None:
+                        self._record_skipped_locked(item_id)
+                    raise RepairBudgetExceededError(
+                        f"Repair HTTP attempt budget exhausted ({self.http_attempts}/{self.max_http_attempts})"
+                    )
+                self.http_attempts += 1
+                return rem
+
+        def _check_wait(requested_sleep_s: float) -> None:
+            with self._lock:
+                rem = self._remaining_seconds_locked()
+                if rem is not None and rem <= requested_sleep_s:
+                    if item_id is not None:
+                        self._record_skipped_locked(item_id)
+                    raise RepairBudgetExceededError(
+                        "Repair deadline insufficient for rate-limit backoff"
+                    )
+
+        with llm_http_attempt_guard(
+            _acquire,
+            release_attempt=self.release_http_attempt,
+            check_wait=_check_wait,
+        ):
+            yield
 
     def mark_repaired(self, item_id: int) -> None:
         with self._lock:
@@ -349,6 +436,7 @@ class RepairBudgetTracker:
                 "max_unique_repairs": self.max_unique_repairs,
                 "reserved_ids": set(self.reserved_ids),
                 "repaired_ids": set(self.repaired_ids),
+                "logical_repair_calls": self.logical_repair_calls,
                 "http_attempts": self.http_attempts,
                 "skipped_over_budget": list(self.skipped_over_budget),
                 "remaining_item_budget": max(
@@ -658,7 +746,7 @@ def repair_structural_item(
     ]
 
     for attempt in range(max(1, max_attempts)):
-        if budget_tracker is not None and not budget_tracker.try_consume_http_attempt(
+        if budget_tracker is not None and not budget_tracker.can_attempt_http(
             item.index
         ):
             logger.warning(
@@ -668,11 +756,28 @@ def repair_structural_item(
                 max_attempts,
             )
             return None
+        if budget_tracker is not None:
+            budget_tracker.record_logical_call()
         try:
-            response = call_llm(messages=messages, model=model)
+            attempt_ctx = (
+                budget_tracker.http_attempt_scope(item.index)
+                if budget_tracker is not None
+                else nullcontext()
+            )
+            with attempt_ctx:
+                response = call_llm(messages=messages, model=model)
             raw_content = (response.choices[0].message.content or "").strip()
             parsed = parse_json_strict_keys(raw_content)
-        except _FATAL_OPENAI_ERRORS:
+        except RepairBudgetExceededError as exc:
+            logger.warning(
+                "Repair HTTP attempt budget/deadline exhausted during key '%s' attempt %d/%d: %s",
+                key,
+                attempt + 1,
+                max_attempts,
+                exc,
+            )
+            return None
+        except (LLMBudgetExceededError, *_FATAL_OPENAI_ERRORS):
             raise
         except Exception as exc:
             logger.warning(
@@ -770,7 +875,7 @@ def _condense_fast_item(
         ensure_ascii=False,
     )
 
-    if budget_tracker is not None and not budget_tracker.try_consume_http_attempt(
+    if budget_tracker is not None and not budget_tracker.can_attempt_http(
         item.index
     ):
         logger.warning(
@@ -778,15 +883,23 @@ def _condense_fast_item(
             key,
         )
         return None
+    if budget_tracker is not None:
+        budget_tracker.record_logical_call()
 
     try:
-        response = call_llm(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_payload},
-            ],
-            model=model,
+        attempt_ctx = (
+            budget_tracker.http_attempt_scope(item.index)
+            if budget_tracker is not None
+            else nullcontext()
         )
+        with attempt_ctx:
+            response = call_llm(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                model=model,
+            )
         raw_content = (response.choices[0].message.content or "").strip()
         parsed = parse_json_strict_keys(raw_content)
     except Exception as exc:

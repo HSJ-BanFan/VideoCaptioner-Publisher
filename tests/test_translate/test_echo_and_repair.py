@@ -6,12 +6,24 @@ import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
+import httpx
+import openai
 import pytest
 from diskcache import Cache
 
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleProcessData
-from videocaptioner.core.llm.client import get_active_llm_budget, llm_budget_scope
+from videocaptioner.core.llm import client as llm_client
+from videocaptioner.core.llm.client import (
+    LLMBudgetExceededError,
+    get_active_llm_budget,
+    llm_budget_scope,
+)
+from videocaptioner.core.llm.context import (
+    clear_task_context,
+    get_task_context,
+    set_task_context,
+)
 from videocaptioner.core.prompts import get_prompt
 from videocaptioner.core.translate.base import TRANSLATE_CACHE_SCHEMA_VERSION
 from videocaptioner.core.translate.factory import TranslatorFactory
@@ -921,7 +933,9 @@ def test_shared_repair_budget_caps_stage1_structural_and_counts_http_attempts(
     assert tracker.skipped_over_budget == [60]
     assert "60" not in calls_per_key
     assert "90" not in calls_per_key  # Stage-2 skipped because 0 budget remains
-    assert tracker.http_attempts == 6  # 4*1 + 1*2 = 6 actual HTTP calls for 5 unique items
+    assert tracker.logical_repair_calls == 6  # 4*1 + 1*2 logical calls for 5 unique items
+    assert tracker.http_attempts == 0  # monkeypatched call_llm dispatches 0 real SDK HTTP requests
+    assert tracker.snapshot()["logical_repair_calls"] == 6
 
     # Also verify max_http_attempts and expired deadline guardrails
     http_limited = RepairBudgetTracker(
@@ -1200,3 +1214,326 @@ def test_deterministic_first_occurrence_and_chapter_scoped_glossary_projection(
     assert "map => map 映射函数" in p3
     assert "map => 路线图" not in p3
     tr.stop()
+
+
+def _install_mock_sdk_transport(monkeypatch, responder):
+    """Install a real OpenAI SDK client backed by offline httpx.MockTransport."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://offline.invalid/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
+    monkeypatch.setattr(llm_client, "_temperature_unsupported", set())
+
+    requests: List[Dict[str, Any]] = []
+    lock = threading.Lock()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        with lock:
+            requests.append(
+                {
+                    "body": body,
+                    "budget": get_active_llm_budget(),
+                    "task_context": get_task_context(),
+                }
+            )
+        answer = responder(body)
+        if isinstance(answer, httpx.Response):
+            return answer
+        return httpx.Response(
+            200,
+            json={
+                "id": "offline-mock",
+                "object": "chat.completion",
+                "created": 0,
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(answer, ensure_ascii=False),
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            },
+        )
+
+    sdk = openai.OpenAI(
+        api_key="offline-test-key",
+        base_url="https://offline.invalid/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(llm_client, "get_llm_client", lambda: sdk)
+    return sdk, requests
+
+
+def test_parallel_translate_workers_inherit_global_llm_budget_and_enforce_cap(
+    isolated_cache, monkeypatch
+):
+    def echo_answer(body: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+        payload = json.loads(body["messages"][-1]["content"])
+        return {k: {"src": src, "tr": "保留完整内容"} for k, src in payload.items()}
+
+    two_sentences = ASRData(
+        [
+            ASRDataSeg("Keep the first database record.", 0, 3000),
+            ASRDataSeg("Keep the second database record.", 3000, 6000),
+        ]
+    )
+
+    sdk1, reqs1 = _install_mock_sdk_transport(monkeypatch, echo_answer)
+    tr1 = LLMTranslator(
+        thread_num=2,
+        batch_num=1,
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+        model="offline-contract-model",
+        custom_prompt="",
+        is_reflect=False,
+        update_callback=None,
+        echo_anchoring=True,
+    )
+    tr1._cache = isolated_cache
+    set_task_context("budget-worker-test", "fixture.srt", "translate")
+    try:
+        with llm_budget_scope(max_attempts=2) as budget:
+            out = tr1.translate_subtitle(two_sentences)
+        assert len(out.segments) == 2
+        assert len(reqs1) == 2
+        assert budget.attempts_used == 2
+        assert all(item["budget"] is budget for item in reqs1)
+        assert all(
+            item["task_context"] is not None
+            and item["task_context"].task_id == "budget-worker-test"
+            for item in reqs1
+        )
+    finally:
+        clear_task_context()
+        tr1.stop()
+        sdk1.close()
+
+    # Global max_attempts=1 must cap total SDK HTTP dispatches across worker threads <= 1 and fail translation
+    sdk2, reqs2 = _install_mock_sdk_transport(monkeypatch, echo_answer)
+    tr2 = LLMTranslator(
+        thread_num=2,
+        batch_num=1,
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+        model="offline-contract-model",
+        custom_prompt="",
+        is_reflect=False,
+        update_callback=None,
+        echo_anchoring=True,
+    )
+    tr2._cache = isolated_cache
+    try:
+        with llm_budget_scope(max_attempts=1) as tight_budget:
+            with pytest.raises(RuntimeError, match="Translation failed"):
+                tr2.translate_subtitle(two_sentences)
+        assert len(reqs2) <= 1
+        assert tight_budget.attempts_used == len(reqs2)
+    finally:
+        tr2.stop()
+        sdk2.close()
+
+
+def test_repair_http_attempts_tracks_sdk_temperature_retry_cap_rollback_and_cache(
+    tmp_path, monkeypatch
+):
+    llm_cache = Cache(str(tmp_path / "llm_cache"))
+    monkeypatch.setattr("videocaptioner.core.llm.client.get_llm_cache", lambda: llm_cache)
+    cache_mod.disable_cache()
+
+    def echo_with_temp_400(body: Dict[str, Any]):
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "temperature is unsupported by this model",
+                        "type": "invalid_request_error",
+                        "param": "temperature",
+                        "code": None,
+                    }
+                },
+            )
+        payload = json.loads(body["messages"][-1]["content"])
+        return {k: {"src": src, "tr": "保留完整内容"} for k, src in payload.items()}
+
+    item = SubtitleProcessData(
+        index=1, original_text="Do not delete the database record."
+    )
+
+    try:
+        # 1. Temperature-400 compatibility retry counts 2 SDK HTTP attempts vs 1 logical call
+        sdk1, reqs1 = _install_mock_sdk_transport(monkeypatch, echo_with_temp_400)
+        try:
+            tracker1 = RepairBudgetTracker(total_items=100, max_repair_ratio=0.05)
+            with llm_budget_scope(max_attempts=5) as global_budget1:
+                res1 = run_targeted_repairs(
+                    [item],
+                    structural_failed_indices=[1],
+                    model="offline-contract-model",
+                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                    context_bundle=None,
+                    budget_tracker=tracker1,
+                )
+            assert res1 == {1: "保留完整内容"}
+            assert len(reqs1) == 2
+            assert global_budget1.attempts_used == 2
+            assert tracker1.http_attempts == 2
+            assert tracker1.logical_repair_calls == 1
+        finally:
+            sdk1.close()
+
+        # 2. RepairBudgetTracker.max_http_attempts=1 halts BEFORE the 2nd SDK retry dispatch
+        sdk2, reqs2 = _install_mock_sdk_transport(monkeypatch, echo_with_temp_400)
+        try:
+            tracker2 = RepairBudgetTracker(
+                total_items=100, max_repair_ratio=0.05, max_http_attempts=1
+            )
+            with llm_budget_scope(max_attempts=5) as global_budget2:
+                res2 = run_targeted_repairs(
+                    [item],
+                    structural_failed_indices=[1],
+                    model="offline-contract-model",
+                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                    context_bundle=None,
+                    budget_tracker=tracker2,
+                )
+            assert res2 == {}
+            assert len(reqs2) == 1
+            assert global_budget2.attempts_used == 1
+            assert tracker2.http_attempts == 1
+            assert tracker2.logical_repair_calls == 1
+            assert tracker2.skipped_over_budget == [1]
+        finally:
+            sdk2.close()
+
+        # 3. Exhausted outer global LLMBudget aborts retry and rolls back tracker.http_attempts
+        sdk3, reqs3 = _install_mock_sdk_transport(monkeypatch, echo_with_temp_400)
+        try:
+            tracker3 = RepairBudgetTracker(total_items=100, max_repair_ratio=0.05)
+            with llm_budget_scope(max_attempts=1) as tight_global:
+                with pytest.raises(LLMBudgetExceededError):
+                    run_targeted_repairs(
+                        [item],
+                        structural_failed_indices=[1],
+                        model="offline-contract-model",
+                        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                        context_bundle=None,
+                        budget_tracker=tracker3,
+                    )
+            assert len(reqs3) == 1
+            assert tight_global.attempts_used == 1
+            assert tracker3.http_attempts == 1
+            assert tracker3.logical_repair_calls == 1
+        finally:
+            sdk3.close()
+
+        # 4. Cache hit in call_llm() records 0 real SDK HTTP attempts and 1 logical repair call
+        def direct_echo(body: Dict[str, Any]):
+            payload = json.loads(body["messages"][-1]["content"])
+            return {k: {"src": src, "tr": "保留完整内容"} for k, src in payload.items()}
+
+        cache_mod.enable_cache()
+        sdk4, reqs4 = _install_mock_sdk_transport(monkeypatch, direct_echo)
+        try:
+            warm_tracker = RepairBudgetTracker(total_items=100, max_repair_ratio=0.05)
+            with llm_budget_scope(max_attempts=5) as warm_budget:
+                warm_res = run_targeted_repairs(
+                    [item],
+                    structural_failed_indices=[1],
+                    model="offline-contract-model",
+                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                    context_bundle=None,
+                    budget_tracker=warm_tracker,
+                )
+            assert warm_res == {1: "保留完整内容"}
+            assert len(reqs4) == 1
+            assert warm_budget.attempts_used == 1
+            assert warm_tracker.http_attempts == 1
+
+            reqs4.clear()
+            cached_tracker = RepairBudgetTracker(total_items=100, max_repair_ratio=0.05)
+            with llm_budget_scope(max_attempts=5) as cached_budget:
+                cached_res = run_targeted_repairs(
+                    [item],
+                    structural_failed_indices=[1],
+                    model="offline-contract-model",
+                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                    context_bundle=None,
+                    budget_tracker=cached_tracker,
+                )
+            assert cached_res == {1: "保留完整内容"}
+            assert len(reqs4) == 0
+            assert cached_budget.attempts_used == 0
+            assert cached_tracker.http_attempts == 0
+            assert cached_tracker.logical_repair_calls == 1
+        finally:
+            cache_mod.disable_cache()
+            sdk4.close()
+
+        # 5. Stage-2 speed-trim in worker thread also counts SDK temperature-400 retry accurately
+        def condense_with_temp_400(body: Dict[str, Any]):
+            if "temperature" in body:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "temperature is unsupported by this model",
+                            "type": "invalid_request_error",
+                            "param": "temperature",
+                            "code": None,
+                        }
+                    },
+                )
+            payload = json.loads(body["messages"][-1]["content"])
+            k = next(iter(payload.keys()))
+            return {k: "精简核心要点。"}
+
+        items_s2 = [
+            SubtitleProcessData(
+                index=i,
+                original_text=f"Sentence {i}.",
+                translated_text="普通短句。",
+                start_time=(i - 1) * 3000,
+                end_time=i * 3000,
+            )
+            for i in range(1, 21)
+        ]
+        items_s2[9] = SubtitleProcessData(
+            index=10,
+            original_text="Fast sentence ten with redundant phrasing.",
+            translated_text="这是一段语速很快的长句，里面塞满了非常多可以精简的书面表达外壳。",
+            start_time=27000,
+            end_time=29600,
+        )
+        sdk5, reqs5 = _install_mock_sdk_transport(monkeypatch, condense_with_temp_400)
+        try:
+            tracker5 = RepairBudgetTracker(total_items=20, max_repair_ratio=0.05)
+            with llm_budget_scope(max_attempts=5) as global_budget5:
+                res5 = run_targeted_repairs(
+                    items_s2,
+                    structural_failed_indices=[],
+                    model="offline-contract-model",
+                    target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+                    context_bundle=None,
+                    max_repair_ratio=0.05,
+                    budget_tracker=tracker5,
+                    thread_num=2,
+                )
+            assert res5 == {10: "精简核心要点。"}
+            assert len(reqs5) == 2
+            assert global_budget5.attempts_used == 2
+            assert tracker5.http_attempts == 2
+            assert tracker5.logical_repair_calls == 1
+        finally:
+            sdk5.close()
+    finally:
+        cache_mod.disable_cache()
+        llm_cache.close()

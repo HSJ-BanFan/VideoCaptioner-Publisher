@@ -1,6 +1,7 @@
 """翻译器基类"""
 
 import atexit
+import contextvars
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, List, Optional, Tuple, TypeGuard, cast
@@ -154,8 +155,12 @@ class BaseTranslator(ABC):
         translated_list: List[SubtitleProcessData] = []
         failed_chunks: List[Tuple[int, int, str]] = []
 
+        if self.executor is None:
+            raise RuntimeError("Translator thread pool is not initialized")
+
         for chunk in chunks:
-            future = self.executor.submit(self._safe_translate_chunk, chunk)
+            ctx = contextvars.copy_context()
+            future = self.executor.submit(ctx.run, self._safe_translate_chunk, chunk)
             future_to_chunk[future] = chunk
 
         for future in as_completed(future_to_chunk):

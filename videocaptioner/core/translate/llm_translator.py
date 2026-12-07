@@ -361,6 +361,8 @@ class LLMTranslator(BaseTranslator):
                 pending_dict.pop(key, None)
                 with self._repair_lock:
                     self._structural_repaired_indices.add(target_item.index)
+            elif tracker.is_skipped_over_budget(target_item.index):
+                over_budget_keys.append(key)
 
         return over_budget_keys
 
