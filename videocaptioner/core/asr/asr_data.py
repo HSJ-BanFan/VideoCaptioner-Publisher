@@ -57,12 +57,14 @@ class ASRDataSeg:
         end_time: int,
         translated_text: str = "",
         raw_text: str = "",
+        words: Optional[List["ASRDataSeg"]] = None,
     ):
         self.text = text
         self.translated_text = translated_text
         self.start_time = start_time
         self.end_time = end_time
         self.raw_text = raw_text
+        self.words = words
 
     def to_srt_ts(self) -> str:
         """Convert to SRT timestamp format"""
