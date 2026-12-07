@@ -17,7 +17,7 @@ from videocaptioner.core.utils.logger import setup_logger
 
 logger = setup_logger("subtitle_translator")
 
-TRANSLATE_CACHE_SCHEMA_VERSION = "v2"
+TRANSLATE_CACHE_SCHEMA_VERSION = "v3"
 
 
 class BaseTranslator(ABC):
@@ -56,9 +56,14 @@ class BaseTranslator(ABC):
                     index=i,
                     original_text=seg.text,
                     raw_text=getattr(seg, "raw_text", ""),
+                    start_time=seg.start_time,
+                    end_time=seg.end_time,
+                    chapter_index=self._resolve_chapter_index(seg.start_time),
                 )
                 for i, seg in enumerate(asr_data.segments, 1)
             ]
+
+            self._prepare_translate_data(translate_data_list)
 
             chunks = self._split_chunks(translate_data_list)
             self._build_chunk_neighbors(chunks)
@@ -66,6 +71,9 @@ class BaseTranslator(ABC):
                 translated_list = self._parallel_translate(chunks)
             finally:
                 self._chunk_neighbors.clear()
+
+            translated_list.sort(key=lambda item: item.index)
+            translated_list = self._post_translate_all(translated_list)
 
             new_segments = self._set_segments_translated_text(
                 asr_data.segments, translated_list
@@ -75,6 +83,22 @@ class BaseTranslator(ABC):
         except Exception as e:
             logger.error(f"Translation failed: {str(e)}")
             raise RuntimeError(f"Translation failed: {str(e)}") from e
+
+    def _resolve_chapter_index(self, start_time: int) -> int:
+        """解析分章索引（子类可覆写以注入视频章节编号）"""
+        return 0
+
+    def _prepare_translate_data(
+        self, translate_data_list: List[SubtitleProcessData]
+    ) -> None:
+        """并行翻译开始前基于完整有序字幕列表的预处理钩子（子类可覆写）"""
+        return None
+
+    def _post_translate_all(
+        self, translated_list: List[SubtitleProcessData]
+    ) -> List[SubtitleProcessData]:
+        """全量翻译完成并按 index 排序后的后置钩子（子类可覆写）"""
+        return translated_list
 
     def _build_chunk_neighbors(
         self, chunks: List[List[SubtitleProcessData]], window: int = 2
@@ -104,11 +128,23 @@ class BaseTranslator(ABC):
     def _split_chunks(
         self, translate_data_list: List[SubtitleProcessData]
     ) -> List[List[SubtitleProcessData]]:
-        """将字幕分割成块"""
-        return [
-            translate_data_list[i : i + self.batch_num]
-            for i in range(0, len(translate_data_list), self.batch_num)
-        ]
+        """将字幕按章节边界优先、再按 batch_num 分割成块，防止单批混入多个章节上下文"""
+        if not translate_data_list:
+            return []
+        chunks: List[List[SubtitleProcessData]] = []
+        run_start = 0
+        current_chapter = translate_data_list[0].chapter_index
+        for i in range(1, len(translate_data_list)):
+            if translate_data_list[i].chapter_index != current_chapter:
+                run = translate_data_list[run_start:i]
+                for j in range(0, len(run), self.batch_num):
+                    chunks.append(run[j : j + self.batch_num])
+                run_start = i
+                current_chapter = translate_data_list[i].chapter_index
+        tail = translate_data_list[run_start:]
+        for j in range(0, len(tail), self.batch_num):
+            chunks.append(tail[j : j + self.batch_num])
+        return chunks
 
     def _parallel_translate(
         self, chunks: List[List[SubtitleProcessData]]

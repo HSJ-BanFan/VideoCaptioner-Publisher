@@ -3,13 +3,12 @@
 import hashlib
 import json
 import os
-import re
-from collections import Counter
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-import json_repair
 import openai
 
+from videocaptioner.core.asr.asr_data import ASRData
 from videocaptioner.core.entities import SubtitleProcessData
 from videocaptioner.core.llm.client import call_llm, normalize_base_url
 from videocaptioner.core.prompts import get_prompt
@@ -18,57 +17,31 @@ from videocaptioner.core.translate.base import (
     BaseTranslator,
     logger,
 )
+from videocaptioner.core.translate.glossary import (
+    GlossaryEntry,
+    VideoContextBundle,
+    attach_glossary_occurrences,
+    build_chapter_context_block,
+    build_glossary_prompt_block,
+    match_glossary_for_texts,
+)
+from videocaptioner.core.translate.repair import (
+    LEAKED_NOTE_RE,
+    DuplicateJSONKeyError,
+    RepairBudgetTracker,
+    parse_json_strict_keys,
+    repair_structural_item,
+    run_targeted_repairs,
+    validate_echo_batch,
+)
 from videocaptioner.core.translate.types import TargetLanguage
 from videocaptioner.core.utils.cache import generate_cache_key
 
 MAX_STEPS = 3
 
-# Editor/meta note patterns that must never leak into subtitle text
-_LEAKED_NOTE_RE = re.compile(
-    r"^\s*[\(（\[]\s*(?:与上一[句条]合并|合并处理|已合并|注[:：]|译注[:：]|Note\s*:|Merged\s+with).*[\)）\]]\s*$",
-    re.I,
-)
-_TOP_LEVEL_KEY_RE = re.compile(r'(?:^|[{,])\s*"([^"]+)"\s*:', re.M)
-
-
-class DuplicateJSONKeyError(ValueError):
-    """Raised when an LLM JSON response contains duplicate keys."""
-
-    def __init__(self, duplicate_keys: List[str]):
-        self.duplicate_keys = duplicate_keys
-        super().__init__(f"Duplicate JSON keys detected: {duplicate_keys}")
-
-
-def _parse_json_strict_keys(raw_text: str) -> Any:
-    """Parse LLM JSON while detecting duplicate keys even when fences are present."""
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    seen_duplicates: List[str] = []
-
-    def _pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-        counts = Counter(k for k, _ in pairs)
-        for k, cnt in counts.items():
-            if cnt > 1 and k not in seen_duplicates:
-                seen_duplicates.append(k)
-        return dict(pairs)
-
-    try:
-        parsed = json.loads(cleaned, object_pairs_hook=_pairs_hook)
-        if seen_duplicates:
-            raise DuplicateJSONKeyError(seen_duplicates)
-        return parsed
-    except DuplicateJSONKeyError:
-        raise
-    except json.JSONDecodeError:
-        # Check for obvious duplicate top-level keys before falling back to json_repair
-        top_keys = _TOP_LEVEL_KEY_RE.findall(cleaned)
-        dups = [k for k, cnt in Counter(top_keys).items() if cnt > 1]
-        if dups:
-            raise DuplicateJSONKeyError(dups)
-        return json_repair.loads(cleaned)
+# Backward-compatible aliases kept at module level
+_LEAKED_NOTE_RE = LEAKED_NOTE_RE
+_parse_json_strict_keys = parse_json_strict_keys
 
 
 class LLMTranslator(BaseTranslator):
@@ -83,6 +56,13 @@ class LLMTranslator(BaseTranslator):
         custom_prompt: str,
         is_reflect: bool,
         update_callback: Optional[Callable],
+        *,
+        echo_anchoring: bool = False,
+        enable_targeted_repair: bool = False,
+        context_bundle: Optional[VideoContextBundle] = None,
+        max_repair_ratio: float = 0.05,
+        speed_trim_threshold: float = 1.7,
+        speed_trim_min_slot_ms: int = 2500,
     ):
         super().__init__(
             thread_num=thread_num,
@@ -94,9 +74,70 @@ class LLMTranslator(BaseTranslator):
         self.custom_prompt = custom_prompt
         self.is_reflect = is_reflect
         self.MAX_STEPS = MAX_STEPS
+        self.echo_anchoring = echo_anchoring
+        self.enable_targeted_repair = enable_targeted_repair
+        self.context_bundle = context_bundle
+        self.max_repair_ratio = max_repair_ratio
+        self.speed_trim_threshold = speed_trim_threshold
+        self.speed_trim_min_slot_ms = speed_trim_min_slot_ms
+        self._repair_lock = threading.Lock()
+        self._structural_repaired_indices: set[int] = set()
+        self._repair_budget: Optional[RepairBudgetTracker] = None
+        self.last_repair_budget: Optional[RepairBudgetTracker] = None
+        self._active_glossary: Optional[List[GlossaryEntry]] = None
+        self.degraded_missing_echo_chunks: int = 0
+
+    @property
+    def _use_echo_mode(self) -> bool:
+        return bool(self.echo_anchoring and not self.is_reflect)
+
+    def _get_active_glossary(self) -> List[GlossaryEntry]:
+        if self._active_glossary is not None:
+            return self._active_glossary
+        if self.context_bundle is not None:
+            return self.context_bundle.glossary
+        return []
+
+    def translate_subtitle(self, subtitle_data: ASRData) -> ASRData:
+        with self._repair_lock:
+            self._structural_repaired_indices.clear()
+            self._repair_budget = None
+            self.last_repair_budget = None
+            self._active_glossary = None
+            self.degraded_missing_echo_chunks = 0
+        return super().translate_subtitle(subtitle_data)
+
+    def _prepare_translate_data(
+        self, translate_data_list: List[SubtitleProcessData]
+    ) -> None:
+        """Initialize atomic shared repair budget and deterministic global glossary occurrences."""
+        tracker = RepairBudgetTracker(
+            total_items=len(translate_data_list),
+            max_repair_ratio=self.max_repair_ratio,
+        )
+        with self._repair_lock:
+            self._repair_budget = tracker
+            self.last_repair_budget = tracker
+
+        if self.context_bundle is not None and self.context_bundle.glossary:
+            self._active_glossary = attach_glossary_occurrences(
+                self.context_bundle.glossary,
+                translate_data_list,
+            )
+
+    def _resolve_chapter_index(self, start_time: int) -> int:
+        if self.context_bundle is None:
+            return 0
+        chapter = self.context_bundle.get_chapter_for_time(start_time)
+        return chapter.chapter_index if chapter is not None else 0
 
     def _build_system_prompt(self, subtitle_chunk: List[SubtitleProcessData]) -> str:
-        prompt_name = "translate/reflect" if self.is_reflect else "translate/standard"
+        if self.is_reflect:
+            prompt_name = "translate/reflect"
+        elif self.echo_anchoring:
+            prompt_name = "translate/standard_echo"
+        else:
+            prompt_name = "translate/standard"
         base_prompt = get_prompt(
             prompt_name,
             target_language=self.target_language,
@@ -104,6 +145,33 @@ class LLMTranslator(BaseTranslator):
         )
 
         extra_sections: List[str] = []
+        if self.context_bundle is not None:
+            chapter = (
+                self.context_bundle.get_chapter_for_time(subtitle_chunk[0].start_time)
+                if subtitle_chunk
+                else None
+            )
+            chapter_block = build_chapter_context_block(
+                self.context_bundle.video_summary, chapter
+            )
+            if chapter_block:
+                extra_sections.append(chapter_block)
+
+            chunk_chapter_idx = (
+                subtitle_chunk[0].chapter_index if subtitle_chunk else None
+            )
+            matched_terms = match_glossary_for_texts(
+                self._get_active_glossary(),
+                [d.original_text for d in subtitle_chunk],
+                chapter_index=chunk_chapter_idx,
+            )
+            glossary_block = build_glossary_prompt_block(
+                matched_terms,
+                chunk_indices={d.index for d in subtitle_chunk},
+            )
+            if glossary_block:
+                extra_sections.append(glossary_block)
+
         prev_lines, next_lines = self._get_chunk_neighbors(subtitle_chunk)
         if prev_lines or next_lines:
             ctx_parts = ["<readonly_adjacent_context>"]
@@ -147,7 +215,9 @@ class LLMTranslator(BaseTranslator):
         prompt = self._build_system_prompt(subtitle_chunk)
 
         try:
-            clean_translations = self._agent_loop(prompt, subtitle_dict)
+            clean_translations = self._agent_loop(
+                prompt, subtitle_dict, subtitle_chunk=subtitle_chunk
+            )
             for data in subtitle_chunk:
                 key = str(data.index)
                 if key not in clean_translations or not clean_translations[key].strip():
@@ -186,29 +256,148 @@ class LLMTranslator(BaseTranslator):
             return None
         return stripped
 
+    def _repair_unresolved_items(
+        self,
+        pending_dict: Dict[str, str],
+        collected: Dict[str, str],
+        flagged_reasons: Dict[str, str],
+        subtitle_dict: Dict[str, str],
+        subtitle_chunk: Optional[List[SubtitleProcessData]],
+    ) -> List[str]:
+        """Stage-1 targeted single-item repair for items unresolved after batch retries.
+
+        Atomically reserves a slot from the shared `RepairBudgetTracker` BEFORE issuing
+        each repair request. Returns any keys skipped due to exhausted repair budget.
+        """
+        def sort_keys(keys: Iterable[str]) -> List[str]:
+            return sorted(
+                keys, key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x))
+            )
+
+        if subtitle_chunk:
+            ordered_items = list(subtitle_chunk)
+            prev_edge_lines, next_edge_lines = self._get_chunk_neighbors(subtitle_chunk)
+        else:
+            ordered_items = [
+                SubtitleProcessData(
+                    index=int(k) if k.isdigit() else pos,
+                    original_text=subtitle_dict[k],
+                )
+                for pos, k in enumerate(sort_keys(subtitle_dict.keys()), 1)
+            ]
+            prev_edge_lines, next_edge_lines = [], []
+
+        with self._repair_lock:
+            tracker = self._repair_budget
+            if tracker is None:
+                tracker = RepairBudgetTracker(
+                    total_items=len(ordered_items),
+                    max_repair_ratio=self.max_repair_ratio,
+                )
+                self._repair_budget = tracker
+                self.last_repair_budget = tracker
+
+        pos_by_key = {str(item.index): pos for pos, item in enumerate(ordered_items)}
+        over_budget_keys: List[str] = []
+
+        for key in sort_keys(list(pending_dict.keys())):
+            pos = pos_by_key.get(key)
+            if pos is None:
+                target_item = SubtitleProcessData(
+                    index=int(key) if key.isdigit() else 0,
+                    original_text=pending_dict[key],
+                )
+                prev_ctx: List[Tuple[str, str]] = []
+                next_ctx: List[Tuple[str, str]] = []
+            else:
+                target_item = ordered_items[pos]
+                prev_ctx = [
+                    (
+                        ordered_items[i].original_text,
+                        collected.get(str(ordered_items[i].index), ""),
+                    )
+                    for i in range(max(0, pos - 2), pos)
+                ]
+                if len(prev_ctx) < 2 and prev_edge_lines:
+                    need = 2 - len(prev_ctx)
+                    prev_ctx = [(ln, "") for ln in prev_edge_lines[-need:]] + prev_ctx
+
+                next_ctx = [
+                    (
+                        ordered_items[i].original_text,
+                        collected.get(str(ordered_items[i].index), ""),
+                    )
+                    for i in range(pos + 1, min(len(ordered_items), pos + 3))
+                ]
+                if len(next_ctx) < 2 and next_edge_lines:
+                    need = 2 - len(next_ctx)
+                    next_ctx = next_ctx + [(ln, "") for ln in next_edge_lines[:need]]
+
+            if not tracker.try_reserve_item(target_item.index):
+                over_budget_keys.append(key)
+                logger.warning(
+                    "Stage-1 repair budget exhausted (%d/%d); skipping over-budget key '%s'.",
+                    len(tracker.reserved_ids),
+                    tracker.max_unique_repairs,
+                    key,
+                )
+                continue
+
+            repaired = repair_structural_item(
+                target_item,
+                prev_context=prev_ctx,
+                next_context=next_ctx,
+                model=self.model,
+                target_language=self.target_language,
+                context_bundle=self.context_bundle,
+                failure_reason=flagged_reasons.get(key, "validation_failure"),
+                custom_prompt=self.custom_prompt,
+                max_attempts=2,
+                budget_tracker=tracker,
+                active_glossary=self._get_active_glossary(),
+            )
+            if repaired is not None:
+                collected[key] = repaired
+                pending_dict.pop(key, None)
+                with self._repair_lock:
+                    self._structural_repaired_indices.add(target_item.index)
+
+        return over_budget_keys
+
     def _agent_loop(
-        self, system_prompt: str, subtitle_dict: Dict[str, str]
+        self,
+        system_prompt: str,
+        subtitle_dict: Dict[str, str],
+        subtitle_chunk: Optional[List[SubtitleProcessData]] = None,
     ) -> Dict[str, str]:
         """Bounded validation & partial-recovery loop.
 
         Retains valid items when there are no extra/shifted keys, retrying only
         missing or invalid keys instead of re-generating the entire batch.
-        Raises ValueError if any key remains unresolved after MAX_STEPS.
+        When echo_anchoring and enable_targeted_repair are enabled, runs up to 2
+        batch/residual attempts and falls back to single-item ±2 context repair
+        before raising ValueError if any key remains unresolved.
         """
         def sort_keys(keys: Iterable[str]) -> List[str]:
-            return sorted(keys, key=lambda x: int(x) if x.isdigit() else x)
+            return sorted(
+                keys, key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x))
+            )
 
         collected: Dict[str, str] = {}
         pending_dict: Dict[str, str] = dict(subtitle_dict)
+        flagged_reasons: Dict[str, str] = {}
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps(pending_dict, ensure_ascii=False)},
         ]
         last_error = "Unknown validation failure"
+        batch_steps = (
+            2 if (self._use_echo_mode and self.enable_targeted_repair) else self.MAX_STEPS
+        )
 
-        for _step in range(self.MAX_STEPS):
+        for step in range(batch_steps):
             response = call_llm(messages=messages, model=self.model)
-            raw_content = response.choices[0].message.content.strip()
+            raw_content = (response.choices[0].message.content or "").strip()
 
             try:
                 response_dict = _parse_json_strict_keys(raw_content)
@@ -224,6 +413,49 @@ class LLMTranslator(BaseTranslator):
                         ),
                     }
                 )
+                continue
+
+            if self._use_echo_mode:
+                validation = validate_echo_batch(
+                    response_dict,
+                    pending_dict,
+                    self.target_language,
+                    allow_missing_echo_fallback=(step == batch_steps - 1),
+                )
+                if validation.is_valid:
+                    if validation.degraded_missing_echo:
+                        with self._repair_lock:
+                            self.degraded_missing_echo_chunks += 1
+                    collected.update(validation.accepted)
+                    return collected
+
+                last_error = validation.error_message
+                flagged_reasons.update(validation.flagged)
+                if not validation.has_extra_keys:
+                    for k, tr_val in validation.accepted.items():
+                        collected[k] = tr_val
+                        pending_dict.pop(k, None)
+                        flagged_reasons.pop(k, None)
+
+                if not pending_dict:
+                    return collected
+
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            system_prompt
+                            + f"\n\n<validation_feedback>\nPrevious attempt failed ({last_error}). "
+                            f'Return JSON mapping EXACTLY keys {sort_keys(pending_dict.keys())} to '
+                            '{"src": "<verbatim original text>", "tr": "<non-empty translation>"}.\n'
+                            "</validation_feedback>"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(pending_dict, ensure_ascii=False),
+                    },
+                ]
                 continue
 
             is_valid, error_message = self._validate_llm_response(
@@ -253,32 +485,103 @@ class LLMTranslator(BaseTranslator):
 
             # Ask ONLY for the remaining unresolved items on the next step
             messages = [
-                {"role": "system", "content": system_prompt},
+                {
+                    "role": "system",
+                    "content": (
+                        system_prompt
+                        + f"\n\n<validation_feedback>\nPrevious attempt failed ({last_error}). "
+                        f"Return non-empty string translations for EXACTLY these keys: {sort_keys(pending_dict.keys())}.\n</validation_feedback>"
+                    ),
+                },
                 {
                     "role": "user",
                     "content": json.dumps(pending_dict, ensure_ascii=False),
                 },
             ]
-            # Append concise validation hint if structure/empty value was wrong
-            messages[0] = {
-                "role": "system",
-                "content": (
-                    system_prompt
-                    + f"\n\n<validation_feedback>\nPrevious attempt failed ({last_error}). "
-                    f"Return non-empty string translations for EXACTLY these keys: {sort_keys(pending_dict.keys())}.\n</validation_feedback>"
-                ),
-            }
+
+        over_budget_keys: List[str] = []
+        if pending_dict and self.enable_targeted_repair:
+            over_budget_keys = self._repair_unresolved_items(
+                pending_dict,
+                collected,
+                flagged_reasons,
+                subtitle_dict,
+                subtitle_chunk,
+            )
+            if not pending_dict:
+                return collected
 
         unresolved = sort_keys(set(subtitle_dict.keys()) - set(collected.keys()))
+        budget_note = ""
+        if over_budget_keys:
+            tracker = self._repair_budget
+            cap_info = (
+                f"{len(tracker.reserved_ids)}/{tracker.max_unique_repairs}"
+                if tracker is not None
+                else "exhausted"
+            )
+            budget_note = (
+                f" [repair budget exhausted ({cap_info}); skipped over-budget keys {over_budget_keys}]"
+            )
         raise ValueError(
-            f"LLM translation validation failed after {self.MAX_STEPS} attempts; "
-            f"unresolved keys {unresolved}: {last_error}"
+            f"LLM translation validation failed after {batch_steps} attempts; "
+            f"unresolved keys {unresolved}{budget_note}: {last_error}"
         )
+
+    def _post_translate_all(
+        self, translated_list: List[SubtitleProcessData]
+    ) -> List[SubtitleProcessData]:
+        """Stage-2 bounded speed-trim condensation after all chunks complete."""
+        if not self.enable_targeted_repair or not translated_list:
+            return translated_list
+
+        with self._repair_lock:
+            already_structural = len(self._structural_repaired_indices)
+            tracker = self._repair_budget
+            if tracker is None:
+                tracker = RepairBudgetTracker(
+                    total_items=len(translated_list),
+                    max_repair_ratio=self.max_repair_ratio,
+                )
+                if already_structural > 0:
+                    tracker.max_unique_repairs = max(
+                        0, tracker.max_unique_repairs - already_structural
+                    )
+                self._repair_budget = tracker
+                self.last_repair_budget = tracker
+
+        repairs = run_targeted_repairs(
+            translated_list,
+            structural_failed_indices=[],
+            already_repaired_structural_count=already_structural,
+            model=self.model,
+            target_language=self.target_language,
+            context_bundle=self.context_bundle,
+            max_repair_ratio=self.max_repair_ratio,
+            speed_trim_threshold=self.speed_trim_threshold,
+            speed_trim_min_slot_ms=self.speed_trim_min_slot_ms,
+            thread_num=max(1, min(self.thread_num, 3)),
+            custom_prompt=self.custom_prompt,
+            budget_tracker=tracker,
+            active_glossary=self._get_active_glossary(),
+        )
+        if repairs:
+            for item in translated_list:
+                repaired_text = repairs.get(item.index)
+                if repaired_text and repaired_text.strip():
+                    item.translated_text = repaired_text
+        return translated_list
 
     def _validate_llm_response(
         self, response_dict: Any, subtitle_dict: Dict[str, str]
     ) -> Tuple[bool, str]:
         """严格验证LLM翻译结果（键集合一致 + 非空有效字符串 + 无编辑指令泄漏）"""
+        if self._use_echo_mode:
+            validation = validate_echo_batch(
+                response_dict, subtitle_dict, self.target_language
+            )
+            return validation.is_valid, validation.error_message
+
         if not isinstance(response_dict, dict):
             return (
                 False,
@@ -289,7 +592,9 @@ class LLMTranslator(BaseTranslator):
         actual_keys = set(response_dict.keys())
 
         def sort_keys(keys):
-            return sorted(keys, key=lambda x: int(x) if str(x).isdigit() else str(x))
+            return sorted(
+                keys, key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x))
+            )
 
         if expected_keys != actual_keys:
             missing = expected_keys - actual_keys
@@ -342,6 +647,7 @@ class LLMTranslator(BaseTranslator):
             "endpoint": endpoint,
             "target_language": self.target_language.value,
             "is_reflect": bool(self.is_reflect),
+            "echo_anchoring": bool(self.echo_anchoring),
             "prompt_digest": prompt_digest,
             "chunk": chunk,
         }
