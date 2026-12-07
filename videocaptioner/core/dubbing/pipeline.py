@@ -28,10 +28,11 @@ from .subtitle_parser import load_dubbing_segments
 
 ProgressCallback = Callable[[int, str], None]
 
-_OPEN_END_CHARS = set("的得地从在把被向对给往于和与及或而但并里上中下们着过是让用将由按比到去来")
+_OPEN_END_CHARS = set("的得从在把被向给往于和与及或而但并让将由按比")
+_TRAILING_CLOSERS = "\"'”’）)]】》」』"
 _PUNC_END = tuple("，。！？；：、—…,.!?;:-")
 _SENTENCE_END = (".", "?", "!", "。", "！", "？")
-_CLAUSE_END = (".", "?", "!", ",", ";", ":", "—", "--", "，", "。", "！", "？", "；", "：")
+_CLAUSE_END = (".", "?", "!", ",", ";", ":", "—", "--", "，", "。", "！", "？", "；", "：", "、")
 _MIN_DISPLAY_CUE_MS = 120
 _DISPLAY_GAP_MS = 10
 _TIMING_PROVENANCE_RANK = {
@@ -65,6 +66,25 @@ def _join_display_texts(left: str, right: str) -> str:
     return left_s + " " + right_s
 
 
+def _strip_trailing_closers(text: str) -> str:
+    return text.strip().rstrip(_TRAILING_CLOSERS).rstrip()
+
+
+def _ends_with_sentence_punct(text: str) -> bool:
+    core = _strip_trailing_closers(text)
+    return bool(core) and core.endswith(_SENTENCE_END)
+
+
+def _ends_with_clause_punct(text: str) -> bool:
+    core = _strip_trailing_closers(text)
+    return bool(core) and core.endswith(_CLAUSE_END)
+
+
+def _ends_with_punc(text: str) -> bool:
+    core = _strip_trailing_closers(text)
+    return bool(core) and core.endswith(_PUNC_END)
+
+
 def _spoken_units(text: str) -> float:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin_words = len(re.findall(r"[A-Za-z0-9]+", text))
@@ -78,20 +98,32 @@ def _join_spoken_clauses(left: str, right: str, source_left: str) -> str:
         return right_s
     if not right_s:
         return left_s
-    if left_s.endswith(_PUNC_END):
-        return left_s + right_s
 
-    src_s = source_left.strip()
     is_cjk = bool(re.search(r"[\u4e00-\u9fff]", left_s + right_s))
+    if _ends_with_punc(left_s):
+        return left_s + right_s if is_cjk else left_s + " " + right_s
+
+    src_core = _strip_trailing_closers(source_left)
     comma = "，" if is_cjk else ", "
+    period = "。" if is_cjk else ". "
     dash = "——" if is_cjk else " — "
 
-    if src_s.endswith((",", ";", ":")):
+    if _ends_with_sentence_punct(source_left):
+        return left_s + period + right_s
+    if src_core.endswith((",", ";", ":", "，", "；", "：", "、")):
         return left_s + comma + right_s
-    if src_s.endswith(("—", "--")):
+    if src_core.endswith(("—", "--")):
         return left_s + dash + right_s
     if is_cjk:
-        if left_s[-1] in _OPEN_END_CHARS or _spoken_units(left_s) <= 4.5:
+        left_units = _spoken_units(left_s)
+        right_units = _spoken_units(right_s)
+        last_clause = re.split(r"[，。！？；：、—…,.!?;:]+", left_s)[-1].strip()
+        last_clause_units = _spoken_units(last_clause)
+        if left_units <= 4.5:
+            return left_s + right_s
+        if left_s[-1] in _OPEN_END_CHARS and not (
+            last_clause_units >= 8.0 and right_units >= 8.0
+        ):
             return left_s + right_s
         return left_s + "，" + right_s
     return left_s + " " + right_s
@@ -313,8 +345,8 @@ class DubbingPipeline:
             if (
                 not self._same_voice_identity(seg, nxt)
                 or gap >= 350
-                or boundary_ref.endswith(_CLAUSE_END)
-                or seg.text_for_tts.strip().endswith(_CLAUSE_END)
+                or _ends_with_clause_punct(boundary_ref)
+                or _ends_with_clause_punct(seg.text_for_tts)
                 or run_span > 7500
             ):
                 clause_runs.append(cur_run)
@@ -340,7 +372,10 @@ class DubbingPipeline:
             )
             run_dur = run[-1].end_ms - run[0].start_ms
             run_end_ref = (run[-1].source_text or run[-1].text_for_tts).strip()
-            is_short_closer = run_end_ref.endswith(_SENTENCE_END) and run_dur <= 1200
+            is_short_closer = (
+                _ends_with_sentence_punct(run_end_ref)
+                or _ends_with_sentence_punct(run[-1].text_for_tts)
+            ) and run_dur <= 1200
 
             allowed_span = max_dur + 800 if is_short_closer else max_dur
             allowed_units = 40.0 if is_short_closer else 35.0
@@ -348,8 +383,8 @@ class DubbingPipeline:
             if (
                 not self._same_voice_identity(prev_last, run_first)
                 or gap >= 350
-                or prev_ref.endswith(_SENTENCE_END)
-                or prev_last.text_for_tts.strip().endswith(_SENTENCE_END)
+                or _ends_with_sentence_punct(prev_ref)
+                or _ends_with_sentence_punct(prev_last.text_for_tts)
                 or combined_span > allowed_span
                 or combined_units > allowed_units
             ):
@@ -382,7 +417,7 @@ class DubbingPipeline:
                 )
                 char_spans.append((len(cur_text) - len(piece), len(cur_text)))
 
-        if len(grp_segs) > 1 and not cur_text.endswith(_PUNC_END):
+        if len(grp_segs) > 1 and not _ends_with_punc(cur_text):
             if re.search(r"[\u4e00-\u9fff]", cur_text):
                 cur_text += "。"
 

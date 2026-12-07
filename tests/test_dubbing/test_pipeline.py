@@ -7,7 +7,13 @@ from pydub.generators import Sine
 
 from videocaptioner.cli.commands.dub import _build_dubbing_config
 from videocaptioner.core.dubbing import DubbingConfig, DubbingPipeline, DubbingSegment
-from videocaptioner.core.dubbing.pipeline import _PhraseGroup
+from videocaptioner.core.dubbing.audio import mux_dubbed_audio
+from videocaptioner.core.dubbing.pipeline import (
+    _ends_with_clause_punct,
+    _ends_with_sentence_punct,
+    _join_spoken_clauses,
+    _PhraseGroup,
+)
 from videocaptioner.core.speech import SynthesisResult
 
 
@@ -232,7 +238,7 @@ def test_phrase_grouping_silence_trim_and_word_boundary_subtitle_sync(tmp_path, 
 
     # All 3 fragments merged into 1 single TTS request!
     assert len(synth.calls) == 1
-    assert "就把它当成团队里能分派任务的队友" in synth.calls[0]
+    assert "就把它当成团队里，能分派任务的队友" in synth.calls[0]
     # Because padding was trimmed and fragments merged across 4.65s, speed_factor stays near 1.0x!
     assert all(seg.speed_factor <= 1.15 for seg in res.segments)
     assert all(seg.boundary_source == "edge_word_boundary" for seg in res.segments)
@@ -788,3 +794,137 @@ def test_display_timing_sources_report_distinguishes_wb_intra_word_and_estimated
         "group_exact": 0,
     }
     assert sum(report_est["display_timing_sources"].values()) == report_est["display_cue_count"]
+
+
+def test_diagnosis_sentence_pairs_never_glue_without_punctuation(monkeypatch):
+    """Reproduces diagnosis.md #1: 对/去/地 complete clauses never run together with zero punctuation."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+    )
+    pipeline = DubbingPipeline(cfg)
+
+    pairs = [
+        (
+            "这感觉不太对",
+            "这个新方法就没有这种限制",
+            "and it just felt wrong.",
+            "This new approach has no such limit.",
+        ),
+        (
+            "你可以直接奔着目标去",
+            "但很多工作做完这步",
+            "you can head straight toward the goal.",
+            "But a lot of work still has fog after that step.",
+        ),
+        (
+            "规划如何到达目的地",
+            "这就是它叫 Wayfinder 的原因",
+            "planning how to reach the destination.",
+            "That is why it is called Wayfinder.",
+        ),
+    ]
+
+    for left_zh, right_zh, left_en, right_en in pairs:
+        # (a) With English source_text ending in '.', _build_phrase_groups keeps them separate
+        segs = [
+            DubbingSegment(
+                index=1,
+                start_ms=0,
+                end_ms=1500,
+                text=left_zh,
+                source_text=left_en,
+            ),
+            DubbingSegment(
+                index=2,
+                start_ms=1550,
+                end_ms=3200,
+                text=right_zh,
+                source_text=right_en,
+            ),
+        ]
+        groups = pipeline._build_phrase_groups(segs)
+        assert len(groups) == 2, f"Expected separate groups for {left_zh!r} + {right_zh!r}"
+
+        # (b) Even with empty source_text, _join_spoken_clauses MUST NOT glue them with zero punct
+        joined_no_src = _join_spoken_clauses(left_zh, right_zh, "")
+        assert f"{left_zh}{right_zh}" not in joined_no_src
+        assert joined_no_src == f"{left_zh}，{right_zh}"
+
+        # (c) With sentence-ending source_left, _join_spoken_clauses inserts Chinese period '。'
+        joined_with_src = _join_spoken_clauses(left_zh, right_zh, left_en)
+        assert joined_with_src == f"{left_zh}。{right_zh}"
+
+    # Unambiguous dangling particles still join short/tight modifiers without broken commas
+    assert _join_spoken_clauses("这是一个很大的", "问题", "") == "这是一个很大的问题"
+    assert _join_spoken_clauses("我们可以", "直接开始", "") == "我们可以直接开始"
+    # Two long independent CJK clauses never glue with zero punctuation even if left ends in '在'
+    long_left = "这就是整个方案最核心的问题所在"
+    long_right = "所以接下来我们要重点解决它"
+    assert _join_spoken_clauses(long_left, long_right, "") == f"{long_left}，{long_right}"
+
+
+def test_quote_and_bracket_aware_sentence_boundaries_break_phrase_groups(monkeypatch):
+    """Closing quotes/brackets after terminal punctuation close sentence boundaries cleanly."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+    )
+    pipeline = DubbingPipeline(cfg)
+
+    for text in ("他说：“没问题。”", "它上面问：“要怎么改？”", 'He shouted "stop!"', 'She asked "why?"'):
+        assert _ends_with_sentence_punct(text)
+        assert _ends_with_clause_punct(text)
+
+    assert _ends_with_clause_punct("（先做个补充，）")
+    assert not _ends_with_sentence_punct("（先做个补充，）")
+
+    quoted_cases = [
+        ("他说：“这感觉不太对。”", "下一句应该单独成组", "", ""),
+        ("它上面问：“你要选哪个？”", "我马上给出答复", "", ""),
+        ("他大喊快停下", "然后大家立刻停了下来", 'He shouted "stop!"', "Everyone stopped right away."),
+        ("她轻声问道", "没有人立刻回答", 'She asked "why?"', "Nobody answered at once."),
+    ]
+    for left_zh, right_zh, left_en, right_en in quoted_cases:
+        segs = [
+            DubbingSegment(index=1, start_ms=0, end_ms=1400, text=left_zh, source_text=left_en),
+            DubbingSegment(index=2, start_ms=1450, end_ms=2900, text=right_zh, source_text=right_en),
+        ]
+        groups = pipeline._build_phrase_groups(segs)
+        assert len(groups) == 2, f"Expected quote-terminated split for {(left_zh, left_en)!r}"
+
+
+def test_mux_dubbed_audio_sets_192k_aac_bitrate_for_replace_and_mix(tmp_path, monkeypatch):
+    """mux_dubbed_audio passes -c:a aac -b:a 192k in both replace-audio and mixed-audio modes."""
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd, check=True, **_kwargs):
+        recorded_cmds.append(list(cmd))
+
+    monkeypatch.setattr("videocaptioner.core.dubbing.audio.subprocess.run", fake_run)
+    monkeypatch.setattr("videocaptioner.core.dubbing.audio._video_has_audio", lambda _p: True)
+
+    out_replace = tmp_path / "replace.mp4"
+    mux_dubbed_audio("in.mp4", "dub.wav", str(out_replace), mix_original_audio=False)
+
+    out_mix = tmp_path / "mix.mp4"
+    mux_dubbed_audio("in.mp4", "dub.wav", str(out_mix), mix_original_audio=True)
+
+    assert len(recorded_cmds) == 2
+    for cmd in recorded_cmds:
+        aac_idx = cmd.index("-c:a")
+        assert cmd[aac_idx : aac_idx + 4] == ["-c:a", "aac", "-b:a", "192k"]
