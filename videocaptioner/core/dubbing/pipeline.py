@@ -14,6 +14,7 @@ from videocaptioner.core.speech import (
     create_speech_synthesizer,
 )
 from videocaptioner.core.split.sentence_grouper import split_chinese_clauses_balanced
+from videocaptioner.core.utils.text_utils import ending_punctuation
 
 from .audio import (
     change_tempo,
@@ -91,6 +92,16 @@ def _spoken_units(text: str) -> float:
     return cjk + latin_words * 1.5
 
 
+def _source_sentence_ends(segment: DubbingSegment) -> bool:
+    reference = segment.source_text or segment.text_for_tts
+    return _ends_with_sentence_punct(reference) or ending_punctuation(segment.text_for_tts) in {
+        "?",
+        "!",
+        "？",
+        "！",
+    }
+
+
 def _join_spoken_clauses(left: str, right: str, source_left: str) -> str:
     left_s = left.strip()
     right_s = right.strip()
@@ -100,6 +111,8 @@ def _join_spoken_clauses(left: str, right: str, source_left: str) -> str:
         return left_s
 
     is_cjk = bool(re.search(r"[\u4e00-\u9fff]", left_s + right_s))
+    if source_left and not _ends_with_sentence_punct(source_left) and left_s.endswith("。"):
+        left_s = left_s[:-1] + ("，" if is_cjk else ",")
     if _ends_with_punc(left_s):
         return left_s + right_s if is_cjk else left_s + " " + right_s
 
@@ -121,9 +134,7 @@ def _join_spoken_clauses(left: str, right: str, source_left: str) -> str:
         last_clause_units = _spoken_units(last_clause)
         if left_units <= 4.5:
             return left_s + right_s
-        if left_s[-1] in _OPEN_END_CHARS and not (
-            last_clause_units >= 8.0 and right_units >= 8.0
-        ):
+        if left_s[-1] in _OPEN_END_CHARS and not (last_clause_units >= 8.0 and right_units >= 8.0):
             return left_s + right_s
         return left_s + "，" + right_s
     return left_s + " " + right_s
@@ -232,7 +243,10 @@ class DubbingPipeline:
                 pos = future_to_pos[future]
                 ordered_groups[pos] = future.result()
                 completed += 1
-                cb(10 + int(completed / total_groups * 70), f"synthesizing {completed}/{total_groups}")
+                cb(
+                    10 + int(completed / total_groups * 70),
+                    f"synthesizing {completed}/{total_groups}",
+                )
 
         groups = [grp for grp in ordered_groups if grp is not None]
 
@@ -325,10 +339,10 @@ class DubbingPipeline:
 
     def _build_phrase_groups(self, segments: list[DubbingSegment]) -> list[_PhraseGroup]:
         if not self.config.merge_phrases or len(segments) <= 1:
-            return [
-                self._finalize_group(gid, [seg])
-                for gid, seg in enumerate(segments, 1)
-            ]
+            return [self._finalize_group(gid, [seg]) for gid, seg in enumerate(segments, 1)]
+
+        max_dur = max(1500, self.config.max_group_duration_ms)
+        continuation_span = max(max_dur, min(12000, max_dur * 2))
 
         # Level 1: Build atomic clause runs so mid-clause breaks are never split
         clause_runs: list[list[DubbingSegment]] = []
@@ -342,12 +356,15 @@ class DubbingPipeline:
             gap = nxt.start_ms - seg.end_ms
             run_span = nxt.end_ms - cur_run[0].start_ms
             boundary_ref = (seg.source_text or seg.text_for_tts).strip()
+            run_limit = max(7500, continuation_span) if seg.source_text else 7500
             if (
                 not self._same_voice_identity(seg, nxt)
                 or gap >= 350
                 or _ends_with_clause_punct(boundary_ref)
-                or _ends_with_clause_punct(seg.text_for_tts)
-                or run_span > 7500
+                or (not seg.source_text and _ends_with_clause_punct(seg.text_for_tts))
+                or ending_punctuation(seg.text_for_tts) in {"?", "!", "？", "！"}
+                or run_span > run_limit
+                or sum(_spoken_units(s.text_for_tts) for s in cur_run + [nxt]) > 70
             ):
                 clause_runs.append(cur_run)
                 cur_run = []
@@ -355,7 +372,6 @@ class DubbingPipeline:
         # Level 2: Merge adjacent clause runs within the same sentence up to bounded span/units
         raw_groups: list[list[DubbingSegment]] = []
         cur_grp: list[DubbingSegment] = []
-        max_dur = max(1500, self.config.max_group_duration_ms)
 
         for run in clause_runs:
             if not cur_grp:
@@ -365,7 +381,6 @@ class DubbingPipeline:
             prev_last = cur_grp[-1]
             run_first = run[0]
             gap = run_first.start_ms - prev_last.end_ms
-            prev_ref = (prev_last.source_text or prev_last.text_for_tts).strip()
             combined_span = run[-1].end_ms - cur_grp[0].start_ms
             combined_units = sum(_spoken_units(x.text_for_tts) for x in cur_grp) + sum(
                 _spoken_units(x.text_for_tts) for x in run
@@ -379,12 +394,14 @@ class DubbingPipeline:
 
             allowed_span = max_dur + 800 if is_short_closer else max_dur
             allowed_units = 40.0 if is_short_closer else 35.0
+            if prev_last.source_text and not _source_sentence_ends(prev_last):
+                allowed_span = max(allowed_span, continuation_span)
+                allowed_units = 70.0
 
             if (
                 not self._same_voice_identity(prev_last, run_first)
                 or gap >= 350
-                or _ends_with_sentence_punct(prev_ref)
-                or _ends_with_sentence_punct(prev_last.text_for_tts)
+                or _source_sentence_ends(prev_last)
                 or combined_span > allowed_span
                 or combined_units > allowed_units
             ):
@@ -396,10 +413,7 @@ class DubbingPipeline:
         if cur_grp:
             raw_groups.append(cur_grp)
 
-        return [
-            self._finalize_group(gid, grp_segs)
-            for gid, grp_segs in enumerate(raw_groups, 1)
-        ]
+        return [self._finalize_group(gid, grp_segs) for gid, grp_segs in enumerate(raw_groups, 1)]
 
     @staticmethod
     def _finalize_group(gid: int, grp_segs: list[DubbingSegment]) -> _PhraseGroup:
@@ -407,6 +421,8 @@ class DubbingPipeline:
         cur_text = ""
         for idx_in_g, seg in enumerate(grp_segs):
             piece = seg.text_for_tts.strip()
+            if seg.source_text and not _source_sentence_ends(seg) and piece.endswith("。"):
+                piece = piece[:-1]
             if idx_in_g == 0:
                 cur_text = piece
                 char_spans.append((0, len(cur_text)))
@@ -417,9 +433,12 @@ class DubbingPipeline:
                 )
                 char_spans.append((len(cur_text) - len(piece), len(cur_text)))
 
-        if len(grp_segs) > 1 and not _ends_with_punc(cur_text):
+        if not _ends_with_punc(cur_text) and _source_sentence_ends(grp_segs[-1]):
+            punctuation = ending_punctuation(grp_segs[-1].source_text or grp_segs[-1].text_for_tts)
             if re.search(r"[\u4e00-\u9fff]", cur_text):
-                cur_text += "。"
+                punctuation = {".": "。", "?": "？", "!": "！"}.get(punctuation, punctuation)
+            core = _strip_trailing_closers(cur_text)
+            cur_text = core + punctuation + cur_text[len(core) :]
 
         return _PhraseGroup(
             group_id=gid,
@@ -530,7 +549,19 @@ class DubbingPipeline:
 
             # Reserve inter-sentence breath without causing snowballing drift on back-to-back cues
             source_pause = max(0, next_nom_s - nom_e)
-            req_gap = breath_gap_ms if source_pause >= breath_gap_ms else (tight_gap_ms if i < n - 1 else 0)
+            req_gap = (
+                breath_gap_ms
+                if source_pause >= breath_gap_ms
+                else (tight_gap_ms if i < n - 1 else 0)
+            )
+            if (
+                i < n - 1
+                and grp.segments[-1].source_text
+                and not _source_sentence_ends(grp.segments[-1])
+                and self._same_voice_identity(grp.segments[-1], groups[i + 1].segments[0])
+                and source_pause < 350
+            ):
+                req_gap = 25
 
             if self.config.fit_mode == "none" or nom_e <= nom_s:
                 factor = 1.0
@@ -760,9 +791,7 @@ class DubbingPipeline:
             elif nxt_s.dubbed_start_ms - cur_s.dubbed_end_ms < 150:
                 cur_s.dubbed_end_ms = nxt_s.dubbed_start_ms
 
-    def _build_display_cues(
-        self, groups: list[_PhraseGroup]
-    ) -> list[tuple[int, int, str]]:
+    def _build_display_cues(self, groups: list[_PhraseGroup]) -> list[tuple[int, int, str]]:
         """Build zero-overlap, audio-boundary-safe display SRT cues after TTS sync.
 
         - Sentences within display_max_cjk + display_soft_tolerance stay intact on 1 line.
@@ -972,12 +1001,10 @@ class DubbingPipeline:
                         left_idx = shortest_idx - 1
                     else:
                         left_dur = (
-                            sub_cues[shortest_idx - 1].end_ms
-                            - sub_cues[shortest_idx - 1].start_ms
+                            sub_cues[shortest_idx - 1].end_ms - sub_cues[shortest_idx - 1].start_ms
                         )
                         right_dur = (
-                            sub_cues[shortest_idx + 1].end_ms
-                            - sub_cues[shortest_idx + 1].start_ms
+                            sub_cues[shortest_idx + 1].end_ms - sub_cues[shortest_idx + 1].start_ms
                         )
                         left_idx = shortest_idx - 1 if left_dur <= right_dur else shortest_idx
                     left_c = sub_cues[left_idx]
@@ -1034,10 +1061,7 @@ class DubbingPipeline:
                 else:
                     e1 = s2
                 sanitized[-1] = (s1, e1, t1, p1)
-            elif (
-                e1 > s2 - _DISPLAY_GAP_MS
-                and s2 - _DISPLAY_GAP_MS >= s1 + _MIN_DISPLAY_CUE_MS
-            ):
+            elif e1 > s2 - _DISPLAY_GAP_MS and s2 - _DISPLAY_GAP_MS >= s1 + _MIN_DISPLAY_CUE_MS:
                 sanitized[-1] = (s1, s2 - _DISPLAY_GAP_MS, t1, p1)
 
             sanitized.append((s2, e2, t2, p2))

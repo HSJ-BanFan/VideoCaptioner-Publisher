@@ -5,6 +5,13 @@
 
 import re
 
+
+def ending_punctuation(text: str) -> str:
+    """Return final punctuation through closing quotes/brackets, without changing text."""
+    core = text.strip().rstrip("\"'”’）)]】》」』} \t\r\n")
+    return core[-1] if core and core[-1] in ".,!?;:，。！？；：、—…-" else ""
+
+
 # ==================== Unicode 字符范围定义 ====================
 
 # 按字符计数的语言（不使用空格分词）

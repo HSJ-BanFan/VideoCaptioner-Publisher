@@ -1,5 +1,4 @@
 import atexit
-import difflib
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Union
@@ -9,6 +8,7 @@ from videocaptioner.core.split.split_by_llm import split_by_llm
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.text_utils import (
     count_words,
+    ending_punctuation,
     is_mainly_cjk,
     is_pure_punctuation,
     is_space_separated_language,
@@ -32,6 +32,26 @@ _LEADING_FILLER_MAX_DURATION_MS = 750
 _LEADING_FILLER_MAX_WORDS = 2
 _LEADING_FILLER_MAX_GAP_MS = 350
 _LEADING_FILLER_WORD_HEADROOM = 3
+
+
+def _combine_short_segments(left: ASRDataSeg, right: ASRDataSeg) -> ASRDataSeg:
+    def join(a: str, b: str) -> str:
+        if is_mainly_cjk(a) and is_mainly_cjk(b):
+            return a.strip() + b.strip()
+        return f"{a.strip()} {b.strip()}".strip()
+
+    word_map = None
+    if left.words is not None or right.words is not None:
+        word_map = (left.words or [left]) + (right.words or [right])
+    return ASRDataSeg(
+        text=join(left.text, right.text),
+        start_time=left.start_time,
+        end_time=right.end_time,
+        translated_text=join(left.translated_text, right.translated_text),
+        raw_text=join(left.raw_text or left.text, right.raw_text or right.text),
+        words=word_map,
+    )
+
 
 # Segments阈值
 SEGMENT_WORD_THRESHOLD = 500  # 长文本Segments阈值(字数)
@@ -72,7 +92,7 @@ def _merge_isolated_leading_fillers(
     max_word_count_cjk: int = MAX_WORD_COUNT_CJK,
     max_word_count_english: int = MAX_WORD_COUNT_ENGLISH,
 ) -> List[ASRDataSeg]:
-    """Fold ultra-short standalone leading fillers (e.g. 'So,', 'Uh,', 'Right,', 'Okay,') into the next segment.
+    """Join short clause prefixes and isolated closers to their continuous host clause.
 
     Any segment ending with explicit question/exclamation punctuation ('[!?！？]'
     before optional closing quotes/brackets) is never treated as a leading filler
@@ -104,15 +124,18 @@ def _merge_isolated_leading_fillers(
         duration = cur.end_time - cur.start_time
         if duration < 0 or duration > _LEADING_FILLER_MAX_DURATION_MS:
             continue
-        if count_words(cur_text) > _LEADING_FILLER_MAX_WORDS:
+        word_count = count_words(cur_text)
+        punctuation = ending_punctuation(cur_text)
+        short_prefix = word_count <= 3 and punctuation in {",", ";", ":", "，", "；", "：", "—"}
+        if word_count > _LEADING_FILLER_MAX_WORDS and not short_prefix:
             continue
         if _EXPLICIT_BOUNDARY_PUNCT_RE.search(cur_text):
             continue
-        if not _LEADING_FILLER_RE.match(cur_text):
+        if not _LEADING_FILLER_RE.match(cur_text) and not short_prefix:
             continue
 
         gap = nxt.start_time - cur.end_time
-        if gap > _LEADING_FILLER_MAX_GAP_MS:
+        if gap < 0 or gap > _LEADING_FILLER_MAX_GAP_MS:
             continue
 
         if is_mainly_cjk(cur_text) and is_mainly_cjk(nxt_text):
@@ -120,46 +143,41 @@ def _merge_isolated_leading_fillers(
         else:
             combined_text = f"{cur_text} {nxt_text}"
 
-        max_words = (
-            max_word_count_cjk
-            if is_mainly_cjk(combined_text)
-            else max_word_count_english
-        )
+        max_words = max_word_count_cjk if is_mainly_cjk(combined_text) else max_word_count_english
         if count_words(combined_text) > max_words + _LEADING_FILLER_WORD_HEADROOM:
             continue
 
-        merged_words = None
-        if cur.words is not None or nxt.words is not None:
-            merged_words = (cur.words or [cur]) + (nxt.words or [nxt])
-
-        merged_translated = ""
-        if cur.translated_text or nxt.translated_text:
-            if is_mainly_cjk(cur.translated_text) and is_mainly_cjk(
-                nxt.translated_text
-            ):
-                merged_translated = (
-                    f"{cur.translated_text.strip()}{nxt.translated_text.strip()}"
-                )
-            else:
-                merged_translated = (
-                    f"{cur.translated_text.strip()} {nxt.translated_text.strip()}".strip()
-                )
-
-        merged[i + 1] = ASRDataSeg(
-            text=combined_text,
-            start_time=cur.start_time,
-            end_time=nxt.end_time,
-            translated_text=merged_translated,
-            words=merged_words,
-        )
+        merged[i + 1] = _combine_short_segments(cur, nxt)
         del merged[i]
+
+    i = 1
+    while i < len(merged):
+        previous, current = merged[i - 1], merged[i]
+        gap = current.start_time - previous.end_time
+        limit = (
+            max_word_count_cjk
+            if is_mainly_cjk(previous.text + current.text)
+            else max_word_count_english
+        )
+        combined = _combine_short_segments(previous, current)
+        if (
+            0 <= current.end_time - current.start_time <= _LEADING_FILLER_MAX_DURATION_MS
+            and count_words(current.text) <= 2
+            and ending_punctuation(current.text) in {".", "。"}
+            and ending_punctuation(previous.text) not in {".", "。", "!", "?", "！", "？"}
+            and 0 <= gap <= _LEADING_FILLER_MAX_GAP_MS
+            and count_words(combined.text) <= limit + _LEADING_FILLER_WORD_HEADROOM
+        ):
+            merged[i - 1] = combined
+            del merged[i]
+            i = max(1, i - 1)
+        else:
+            i += 1
 
     return merged
 
 
-def preprocess_segments(
-    segments: List[ASRDataSeg], need_lower: bool = True
-) -> List[ASRDataSeg]:
+def preprocess_segments(segments: List[ASRDataSeg], need_lower: bool = True) -> List[ASRDataSeg]:
     """预处理ASRSegments
 
     1. 移除纯标点符号的Segments
@@ -253,7 +271,9 @@ class SubtitleSplitter:
             # 3. 确定Segments数并分割
             total_word_count = count_words(txt)
             num_segments = self._determine_num_segments(total_word_count)
-            logger.debug(f"Based on word count {total_word_count},determined segment count: {num_segments}")
+            logger.debug(
+                f"Based on word count {total_word_count},determined segment count: {num_segments}"
+            )
 
             asr_data_list = self._split_asr_data(asr_data, num_segments)
 
@@ -263,6 +283,8 @@ class SubtitleSplitter:
             # 5. 合并并优化
             final_segments = self._merge_processed_segments(processed_segments)
             final_segments = self._merge_isolated_leading_fillers(final_segments)
+            if re.sub(r"\s", "", "".join(seg.text for seg in final_segments)) != re.sub(r"\s", "", txt):
+                raise ValueError("Split output changed or omitted source text")
 
             return ASRData(final_segments)
 
@@ -323,9 +345,7 @@ class SubtitleSplitter:
             best_index = split_point
 
             for j in range(start, end):
-                gap = (
-                    asr_data.segments[j + 1].start_time - asr_data.segments[j].end_time
-                )
+                gap = asr_data.segments[j + 1].start_time - asr_data.segments[j].end_time
                 if gap > max_gap:
                     max_gap = gap
                     best_index = j
@@ -361,12 +381,12 @@ class SubtitleSplitter:
         processed_segments = []
         for future in as_completed(futures):
             if not self.is_running:
-                break
+                raise RuntimeError("Subtitle splitting was cancelled")
             try:
                 result = future.result()
                 processed_segments.append(result)
             except Exception as e:
-                logger.error(f"Segment processing failed:{str(e)}")
+                raise RuntimeError(f"Segment processing failed:{str(e)}") from e
 
         return processed_segments
 
@@ -402,47 +422,16 @@ class SubtitleSplitter:
         return self._merge_segments_based_on_sentences(segments, sentences)
 
     def _process_by_rules(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """使用规则进行基础分割(LLM降级方案)
+        """Use bounded sentence/clause fallback while retaining the ordered source words."""
+        from .sentence_grouper import group_words_to_sentences
 
-        规则:
-        1. Grouped by time gaps
-        2. 按常见词分割长句
-        3. 拆分超长Segments
-
-        Args:
-            segments: ASRSegments列表
-
-        Returns:
-            处理后的Segments列表
-        """
-        logger.debug(f"Segments: {len(segments)}")
-
-        # 1. Grouped by time gaps
-        segment_groups = self._group_by_time_gaps(
-            segments, max_gap=RULE_SPLIT_GAP, check_large_gaps=True
-        )
-        logger.debug(f"Grouped by time gaps: {len(segment_groups)}")
-
-        # 2. 按常见词分割长句
-        common_result_groups = []
-        for group in segment_groups:
-            max_word_count = (
-                self.max_word_count_cjk
-                if is_mainly_cjk("".join(seg.text for seg in group))
-                else self.max_word_count_english
-            )
-            if count_words("".join(seg.text for seg in group)) > max_word_count:
-                split_groups = self._split_by_common_words(group)
-                common_result_groups.extend(split_groups)
-            else:
-                common_result_groups.append(group)
-
-        # 3. 拆分超长Segments
-        result_segments = []
-        for group in common_result_groups:
-            result_segments.extend(self._split_long_segment(group))
-
-        return result_segments
+        return group_words_to_sentences(
+            ASRData(segments),
+            max_words_en=self.max_word_count_english,
+            max_chars_cjk=self.max_word_count_cjk,
+            pause_gap_ms=RULE_SPLIT_GAP,
+            llm_model=None,
+        ).segments
 
     def _group_by_time_gaps(
         self,
@@ -498,9 +487,7 @@ class SubtitleSplitter:
 
         return result
 
-    def _split_by_common_words(
-        self, segments: List[ASRDataSeg]
-    ) -> List[List[ASRDataSeg]]:
+    def _split_by_common_words(self, segments: List[ASRDataSeg]) -> List[List[ASRDataSeg]]:
         """在常见连接词处分割
 
         Args:
@@ -589,15 +576,13 @@ class SubtitleSplitter:
 
         for i, seg in enumerate(segments):
             max_word_count = (
-                self.max_word_count_cjk
-                if is_mainly_cjk(seg.text)
-                else self.max_word_count_english
+                self.max_word_count_cjk if is_mainly_cjk(seg.text) else self.max_word_count_english
             )
 
             # 前缀词分割
-            if any(
-                seg.text.lower().startswith(word) for word in prefix_split_words
-            ) and len(current_group) >= int(max_word_count * PREFIX_WORD_RATIO):
+            if any(seg.text.lower().startswith(word) for word in prefix_split_words) and len(
+                current_group
+            ) >= int(max_word_count * PREFIX_WORD_RATIO):
                 result.append(current_group)
                 logger.debug(f"Split before prefix word {seg.text} ")
                 current_group = []
@@ -605,10 +590,7 @@ class SubtitleSplitter:
             # 后缀词分割
             if (
                 i > 0
-                and any(
-                    segments[i - 1].text.lower().endswith(word)
-                    for word in suffix_split_words
-                )
+                and any(segments[i - 1].text.lower().endswith(word) for word in suffix_split_words)
                 and len(current_group) >= int(max_word_count * SUFFIX_WORD_RATIO)
             ):
                 result.append(current_group)
@@ -623,74 +605,18 @@ class SubtitleSplitter:
         return result
 
     def _split_long_segment(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """拆分超长Segments
-
-        策略:寻找最大时间间隔点进行拆分
-
-        Args:
-            segments: Segments列表
-
-        Returns:
-            拆分后的Segments列表
-        """
-        result_segs = []
-        segments_to_process = [segments]
-
-        while segments_to_process:
-            current_segments = segments_to_process.pop(0)
-
-            if not current_segments:
-                continue
-
-            merged_text = "".join(seg.text for seg in current_segments)
-            max_word_count = (
-                self.max_word_count_cjk
-                if is_mainly_cjk(merged_text)
-                else self.max_word_count_english
-            )
-            n = len(current_segments)
-
-            # Segments足够短或无法继续拆分
-            if count_words(merged_text) <= max_word_count or n < RULE_MIN_SEGMENT_SIZE:
-                merged_seg = ASRDataSeg(
-                    merged_text.strip(),
-                    current_segments[0].start_time,
-                    current_segments[-1].end_time,
+        """Keep valid model groups intact; use natural boundaries for oversized groups."""
+        if not segments:
+            return []
+        text = "".join(seg.text for seg in segments).strip()
+        limit = self.max_word_count_cjk if is_mainly_cjk(text) else self.max_word_count_english
+        if count_words(text) <= limit or len(segments) < RULE_MIN_SEGMENT_SIZE:
+            return [
+                ASRDataSeg(
+                    text, segments[0].start_time, segments[-1].end_time, words=list(segments)
                 )
-                result_segs.append(merged_seg)
-                continue
-
-            # 检查时间间隔
-            gaps = [
-                current_segments[i + 1].start_time - current_segments[i].end_time
-                for i in range(n - 1)
             ]
-            all_equal = all(abs(gap - gaps[0]) < 1e-6 for gap in gaps)
-
-            if all_equal:
-                # 间隔相等:中间分割
-                split_index = n // 2
-            else:
-                # 间隔不等:寻找最大间隔点
-                start_idx = max(n // 6, 1)
-                end_idx = min((5 * n) // 6, n - 2)
-                split_index = max(
-                    range(start_idx, end_idx),
-                    key=lambda i: current_segments[i + 1].start_time
-                    - current_segments[i].end_time,
-                    default=n // 2,
-                )
-                if split_index == 0 or split_index == n - 1:
-                    split_index = n // 2
-
-            # 分割并加入处理队列
-            first_segs = current_segments[: split_index + 1]
-            second_segs = current_segments[split_index + 1 :]
-            segments_to_process.extend([first_segs, second_segs])
-
-        # 按时间排序
-        result_segs.sort(key=lambda seg: seg.start_time)
-        return result_segs
+        return self._process_by_rules(segments)
 
     def _merge_processed_segments(
         self, processed_segments: List[List[ASRDataSeg]]
@@ -703,9 +629,7 @@ class SubtitleSplitter:
         final_segments.sort(key=lambda seg: seg.start_time)
         return final_segments
 
-    def _merge_isolated_leading_fillers(
-        self, segments: List[ASRDataSeg]
-    ) -> List[ASRDataSeg]:
+    def _merge_isolated_leading_fillers(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
         """Fold standalone leading filler fragments into the following semantic segment."""
         return _merge_isolated_leading_fillers(
             segments,
@@ -749,10 +673,7 @@ class SubtitleSplitter:
                 and total_words <= max_word_count
             ) or (
                 time_gap < MERGE_VERY_SHORT_GAP
-                and (
-                    current_words < MERGE_VERY_SHORT_WORDS
-                    or next_words < MERGE_VERY_SHORT_WORDS
-                )
+                and (current_words < MERGE_VERY_SHORT_WORDS or next_words < MERGE_VERY_SHORT_WORDS)
                 and total_words <= max_word_count
             )
 
@@ -778,111 +699,18 @@ class SubtitleSplitter:
         sentences: List[str],
         max_unmatched: int = MATCH_MAX_UNMATCHED,
     ) -> List[ASRDataSeg]:
-        """基于LLM返回的句子列表合并ASRSegments
+        """Reanchor model breakpoints to the complete original word stream."""
 
-        使用滑动窗口匹配算法:
-        1. 对每个LLM句子,寻找最佳匹配的ASRSegments序列
-        2. 使用相似度算法进行匹配
-        3. 合并匹配的Segments
+        from .sentence_grouper import reanchor_breakpoints_to_words
 
-        Args:
-            segments: ASRSegments列表
-            sentences: LLM返回的句子列表
-            max_unmatched: 允许的最大未匹配句子数
-
-        Returns:
-            合并后的Segments列表
-
-        Raises:
-            ValueError: Unmatched sentences exceeded threshold时
-        """
-
-        def preprocess_text(s: str) -> str:
-            """文本标准化:小写+空格规范化"""
-            return " ".join(s.lower().split())
-
-        asr_texts = [seg.text for seg in segments]
-        asr_len = len(asr_texts)
-        asr_index = 0
-        threshold = MATCH_SIMILARITY_THRESHOLD
-        max_shift = MATCH_MAX_SHIFT
-        unmatched_count = 0
-
-        new_segments = []
-
-        for sentence in sentences:
-            logger.debug("==========")
-            logger.debug(f"Processing sentence: {sentence}")
-            logger.debug("Next sentences: :" + "".join(asr_texts[asr_index : asr_index + 10]))
-
-            sentence_proc = preprocess_text(sentence)
-            word_count = count_words(sentence_proc)
-            best_ratio = 0.0
-            best_pos = None
-            best_window_size = 0
-
-            # 滑动窗口大小
-            max_window_size = min(word_count * 2, asr_len - asr_index)
-            min_window_size = max(1, word_count // 2)
-            window_sizes = sorted(
-                range(min_window_size, max_window_size + 1),
-                key=lambda x: abs(x - word_count),
-            )
-
-            # 滑动窗口匹配
-            for window_size in window_sizes:
-                max_start = min(asr_index + max_shift + 1, asr_len - window_size + 1)
-                for start in range(asr_index, max_start):
-                    substr = "".join(asr_texts[start : start + window_size])
-                    substr_proc = preprocess_text(substr)
-                    ratio = difflib.SequenceMatcher(
-                        None, sentence_proc, substr_proc
-                    ).ratio()
-
-                    if ratio > best_ratio:
-                        best_ratio = ratio
-                        best_pos = start
-                        best_window_size = window_size
-                    if ratio == 1.0:
-                        break
-                if best_ratio == 1.0:
-                    break
-
-            # 处理匹配结果
-            if best_ratio >= threshold and best_pos is not None:
-                start_seg_index = best_pos
-                end_seg_index = best_pos + best_window_size - 1
-
-                segs_to_merge = segments[start_seg_index : end_seg_index + 1]
-
-                # 按时间切分避免跨度过大
-                seg_groups = self._group_by_time_gaps(segs_to_merge, max_gap=MAX_GAP)
-
-                for group in seg_groups:
-                    merged_text = "".join(seg.text for seg in group)
-                    merged_start_time = group[0].start_time
-                    merged_end_time = group[-1].end_time
-                    merged_seg = ASRDataSeg(
-                        merged_text, merged_start_time, merged_end_time
-                    )
-
-                    logger.debug(f"Merged segments: {merged_seg.text}")
-
-                    # 拆分超长Segments
-                    split_segs = self._split_long_segment(group)
-                    new_segments.extend(split_segs)
-
-                max_shift = MATCH_MAX_SHIFT
-                asr_index = end_seg_index + 1
-            else:
-                logger.warning(f"Cannot match sentence: {sentence}")
-                unmatched_count += 1
-                if unmatched_count > max_unmatched:
-                    raise ValueError(f"Unmatched sentences exceeded threshold {max_unmatched},processing aborted")
-                max_shift = MATCH_LARGE_SHIFT
-                asr_index = min(asr_index + 1, asr_len - 1)
-
-        return new_segments
+        groups = reanchor_breakpoints_to_words(segments, sentences)
+        if groups is None:
+            raise ValueError("Model split boundaries cannot be anchored to the original words")
+        result: List[ASRDataSeg] = []
+        for group in groups:
+            for continuous in self._group_by_time_gaps(group, max_gap=MAX_GAP):
+                result.extend(self._split_long_segment(continuous))
+        return result
 
     def stop(self):
         """停止分割器并清理资源"""
