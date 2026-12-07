@@ -59,6 +59,57 @@ def test_lookahead_borrows_slack_without_fast_neighbor_or_tail(tmp_path, monkeyp
     assert groups[0].fitted_duration_ms == round(2200 / groups[0].atempo_factor)
 
 
+def test_native_speed_budget_prevents_stacked_atempo(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 2840, 3348), _pacing_group(2, 2840, 6000, 1500)]
+    groups[0].initial_trimmed_duration_ms = 4648
+    groups[0].native_speed_factor = 1.40
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert groups[0].atempo_factor <= 1.02
+    assert groups[0].effective_speed_factor <= 1.42
+    assert 0 < groups[0].borrowed_push_ms <= 650
+    assert not warnings
+    assert groups[0].actual_end_ms <= groups[1].actual_start_ms
+    assert groups[-1].actual_end_ms <= 6000
+
+
+@pytest.mark.parametrize("duration,should_warn", [(2200, False), (3500, True)])
+def test_nominal_overflow_warning_uses_allowed_lookahead_push(tmp_path, monkeypatch, duration, should_warn):
+    groups = [_pacing_group(1, 0, 1100, duration), _pacing_group(2, 1100, 6000, 1000)]
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
+    nominal_warnings = [w for w in warnings if "exceeds nominal window" in w]
+    assert bool(nominal_warnings) is should_warn
+    assert groups[0].actual_end_ms <= groups[1].actual_start_ms
+    assert groups[-1].actual_end_ms <= 6000
+
+
+def test_dense_native_groups_preserve_nonoverlap_and_final_tail(tmp_path, monkeypatch):
+    groups = [_pacing_group(i + 1, i * 1500, (i + 1) * 1500, 1500) for i in range(8)]
+    for grp in groups:
+        grp.initial_trimmed_duration_ms = 2000
+        grp.native_speed_factor = 1.4
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert all(a.actual_end_ms <= b.actual_start_ms for a, b in zip(groups, groups[1:]))
+    assert groups[-1].actual_end_ms <= 12000
+    assert max(g.atempo_factor for g in groups[:-1]) <= 1.05
+    assert all(g.fitted_duration_ms == round(g.trimmed_duration_ms / g.atempo_factor) for g in groups)
+
+
+@pytest.mark.parametrize("initial,trimmed,native,expected", [(4648, 3348, 1.4, 1.008), (0, 3348, 1.4, 1.0)])
+def test_native_remaining_budget_uses_measured_shortening_with_rate_fallback(initial, trimmed, native, expected):
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    groups = [_pacing_group(1, 0, 2000, trimmed), _pacing_group(2, 2000, 6000, 1000)]
+    groups[0].native_speed_factor = native
+    groups[0].initial_trimmed_duration_ms = initial
+    plan = pipeline._compute_group_plan(groups, 0, 0, 6000)
+    assert plan.speed == pytest.approx(expected, abs=0.001)
+
+
 def test_no_slack_pressure_retains_push_reservation(tmp_path, monkeypatch):
     groups = [_pacing_group(i + 1, i * 1100, (i + 1) * 1100, 1300) for i in range(6)]
     _arithmetic_audio(monkeypatch, groups)

@@ -190,6 +190,7 @@ class _GroupPlan:
     hard_end_ms: int
     borrowed_early_ms: int
     borrowed_push_ms: int
+    effective_push_ms: int
     tail_emergency: bool = False
 
 
@@ -616,17 +617,24 @@ class DubbingPipeline:
         factor = 1.0
         emergency = False
         if self.config.fit_mode == "tempo" and nom_dur > 0:
-            comfort_cap = min(1.22, self.config.max_speed)
+            prior_speed = 1.0
+            if grp.native_speed_factor > 1.0:
+                if grp.initial_trimmed_duration_ms > 0 and grp.trimmed_duration_ms > 0:
+                    prior_speed = max(1.0, grp.initial_trimmed_duration_ms / grp.trimmed_duration_ms)
+                else:
+                    prior_speed = grp.native_speed_factor
+            remaining_max_speed = max(1.0, self.config.max_speed / prior_speed)
+            remaining_comfort_cap = max(1.0, min(1.22, self.config.max_speed) / prior_speed)
             if grp.trimmed_duration_ms > avail_natural:
                 req_natural = grp.trimmed_duration_ms / avail_natural
-                factor = req_natural if req_natural <= comfort_cap else min(
-                    self.config.max_speed, max(comfort_cap, grp.trimmed_duration_ms / avail_push),
+                factor = req_natural if req_natural <= remaining_comfort_cap else min(
+                    remaining_max_speed, max(remaining_comfort_cap, grp.trimmed_duration_ms / avail_push),
                 )
             if last and placed_s + grp.trimmed_duration_ms / max(1.0, factor) > nominal_timeline_end:
                 factor = min(2.0, grp.trimmed_duration_ms / max(1, nominal_timeline_end - placed_s))
                 emergency = True
         borrow_push = max(0, int(round(placed_s + grp.trimmed_duration_ms / max(1.0, factor) - natural_end)))
-        return _GroupPlan(int(placed_s), factor, req_gap, natural_end, hard_ceil, int(borrow_early), borrow_push, emergency)
+        return _GroupPlan(int(placed_s), factor, req_gap, natural_end, hard_ceil, int(borrow_early), borrow_push, effective_push, emergency)
 
     def _synthesize_and_trim_group_at_speed(
         self, group: _PhraseGroup, work: Path, request_speed: float,
@@ -765,7 +773,7 @@ class DubbingPipeline:
             grp.borrowed_push_ms = max(0, grp.actual_end_ms - plan.natural_end_ms)
 
             overflow_ms = grp.actual_end_ms - grp.end_ms
-            if overflow_ms > max(80, self.config.max_shift_ms):
+            if overflow_ms > max(80, plan.effective_push_ms):
                 warn_msg = (
                     f"group {grp.group_id} (segments {grp.segments[0].index}-{grp.segments[-1].index}) "
                     f"exceeds nominal window by {overflow_ms} ms"
