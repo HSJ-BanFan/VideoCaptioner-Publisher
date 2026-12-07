@@ -35,12 +35,12 @@ _ABBREV_RE = re.compile(
     r"^(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|No|Fig)\.$",
     re.I,
 )
-_TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？][\"'”’）\)\]]*$")
-_STRONG_SINGLE_WORD_PUNCT_RE = re.compile(r"[!?！？][\"'”’）\)\]]*$")
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？][\"'”’）\)\]】》]*$")
+_STRONG_SINGLE_WORD_PUNCT_RE = re.compile(r"[!?！？][\"'”’）\)\]】》]*$")
 _HAS_TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？]")
-_CLAUSE_PUNCT_RE = re.compile(r"[,;，；][\"'”’）\)\]]*$")
+_CLAUSE_PUNCT_RE = re.compile(r"[,;，；][\"'”’）\)\]】》]*$")
 _LEADING_FILLER_RE = re.compile(
-    r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.!?\s]*$",
+    r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.\s]*$",
     re.I,
 )
 _DECIMAL_PREFIX_RE = re.compile(r"^\d+\.$")
@@ -441,20 +441,27 @@ def _merge_leading_fillers(
     *,
     max_duration_ms: int,
 ) -> List[List[ASRDataSeg]]:
-    """Merge short standalone leading fillers (e.g. 'So,', 0.15s) into the start of the next sentence."""
+    """Merge short standalone leading fillers (e.g. 'So,', 0.15s) into the start of the next sentence.
+
+    Any segment ending with explicit question/exclamation punctuation ('[!?！？]'
+    before optional closing quotes/brackets) is never treated as a leading filler
+    or merged forward.
+    """
     merged = [list(g) for g in groups if g]
     for i in range(len(merged) - 2, -1, -1):
         cur = merged[i]
         nxt = merged[i + 1]
         duration = cur[-1].end_time - cur[0].start_time
-        cur_text = _join_words_text(cur)
+        cur_text = _join_words_text(cur).strip()
+        if _STRONG_SINGLE_WORD_PUNCT_RE.search(cur_text):
+            continue
         wc = count_words(cur_text)
         gap = nxt[0].start_time - cur[-1].end_time
         merged_duration = nxt[-1].end_time - cur[0].start_time
         if (
-            duration <= 750
+            0 <= duration <= 750
             and wc <= 2
-            and _LEADING_FILLER_RE.match(cur_text.strip())
+            and _LEADING_FILLER_RE.match(cur_text)
             and gap <= 350
             and merged_duration <= max_duration_ms + 1500
         ):
@@ -495,14 +502,12 @@ def group_words_to_sentences(
             if is_terminal:
                 buf_text = _join_words_text(buf)
                 buf_wc = count_words(buf_text)
-                buf_core = buf_text.strip().strip("\"'“”‘’()[]（）【】")
-                is_strong_non_filler = bool(
+                is_explicit_boundary = bool(
                     _STRONG_SINGLE_WORD_PUNCT_RE.search(cur.text.strip())
-                    and not _LEADING_FILLER_RE.match(buf_core)
                 )
                 if (
                     buf_wc >= 2
-                    or is_strong_non_filler
+                    or is_explicit_boundary
                     or (next_gap is not None and next_gap >= 350)
                 ):
                     macro_chunks.append(buf)

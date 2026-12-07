@@ -23,8 +23,9 @@ MAX_WORD_COUNT_CJK = 26  # CJK文本单行最大字数
 MAX_WORD_COUNT_ENGLISH = 20  # 英文文本单行最大单词数
 
 # 独立口水词前并入护栏
+_EXPLICIT_BOUNDARY_PUNCT_RE = re.compile(r"[!?！？][\"'”’）\)\]】》]*$")
 _LEADING_FILLER_RE = re.compile(
-    r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.!?\s]*$",
+    r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.\s]*$",
     re.I,
 )
 _LEADING_FILLER_MAX_DURATION_MS = 750
@@ -71,9 +72,11 @@ def _merge_isolated_leading_fillers(
     max_word_count_cjk: int = MAX_WORD_COUNT_CJK,
     max_word_count_english: int = MAX_WORD_COUNT_ENGLISH,
 ) -> List[ASRDataSeg]:
-    """Fold ultra-short standalone leading fillers (e.g. 'So,', 'Uh,') into the next segment.
+    """Fold ultra-short standalone leading fillers (e.g. 'So,', 'Uh,', 'Right,', 'Okay,') into the next segment.
 
-    Never touches genuine 1-word questions/exclamations ('Why?', 'What?', 'Stop!').
+    Any segment ending with explicit question/exclamation punctuation ('[!?！？]'
+    before optional closing quotes/brackets) is never treated as a leading filler
+    or merged forward (e.g. 'Why?', 'What?', 'Stop!', 'Right?', 'Okay?', 'So?').
     """
     if len(segments) < 2:
         return list(segments)
@@ -102,6 +105,8 @@ def _merge_isolated_leading_fillers(
         if duration < 0 or duration > _LEADING_FILLER_MAX_DURATION_MS:
             continue
         if count_words(cur_text) > _LEADING_FILLER_MAX_WORDS:
+            continue
+        if _EXPLICIT_BOUNDARY_PUNCT_RE.search(cur_text):
             continue
         if not _LEADING_FILLER_RE.match(cur_text):
             continue

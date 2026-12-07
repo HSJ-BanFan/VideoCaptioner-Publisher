@@ -296,7 +296,7 @@ class TestGroupWordsToSentences:
             "Do not merge that PR.",
         ]
 
-        # Period guard on 1-word list markers ("1.") and fillers ("So?", "So,") stay safe
+        # Period guard on 1-word list markers ("1.") stays safe
         guarded = _make_word_segs(
             ["1.", "Dr.", "Smith", "uses", "e.g.", "3.5", "here."],
             word_dur_ms=200,
@@ -306,14 +306,43 @@ class TestGroupWordsToSentences:
         assert len(grouped_guarded.segments) == 1
         assert grouped_guarded.segments[0].text == "1. Dr. Smith uses e.g. 3.5 here."
 
-        filler_q = _make_word_segs(
-            ["So?", "Let's", "move", "on."],
-            word_dur_ms=150,
-            gap_ms=0,
-        )
-        grouped_filler_q = group_words_to_sentences(ASRData(filler_q))
-        assert len(grouped_filler_q.segments) == 1
-        assert grouped_filler_q.segments[0].text == "So? Let's move on."
+        # Explicit [!?！？] boundary precedence: even filler words ending in ?/! stay separate
+        for token, answer_tokens in (
+            ("Right?", ["No,", "keep", "the", "record."]),
+            ("Okay?", ["Yes,", "keep", "the", "record."]),
+            ("So?", ["Let's", "move", "on."]),
+            ('"Right?"', ["No,", "keep", "the", "record."]),
+        ):
+            words_q = _make_word_segs(
+                [token, *answer_tokens],
+                word_dur_ms=150,
+                gap_ms=0,
+            )
+            grouped_q = group_words_to_sentences(ASRData(words_q))
+            assert [s.text for s in grouped_q.segments] == [
+                token,
+                " ".join(answer_tokens),
+            ]
+
+            # Fragment-level input must also preserve explicit [!?！？] boundaries
+            frags_q = [
+                ASRDataSeg(token, 0, 150),
+                ASRDataSeg(" ".join(answer_tokens), 150, 1800),
+            ]
+            grouped_frag_q = group_words_to_sentences(ASRData(frags_q))
+            assert [s.text for s in grouped_frag_q.segments] == [
+                token,
+                " ".join(answer_tokens),
+            ]
+
+        # Non-question fillers ("Right,", "Okay,") still fold cleanly into the next sentence
+        for filler in ("Right,", "Okay,", "So,"):
+            frags_f = [
+                ASRDataSeg(filler, 0, 150),
+                ASRDataSeg("keep the record.", 200, 1800),
+            ]
+            grouped_f = group_words_to_sentences(ASRData(frags_f))
+            assert [s.text for s in grouped_f.segments] == [f"{filler} keep the record."]
 
     def test_leading_filler_so_merges_into_next_sentence(self):
         # Case 1: Word-level stream where "So." has terminal period + 350ms gap
@@ -706,20 +735,27 @@ class TestSubtitleSplitterDefaultsAndFillerPostPass:
             ASRDataSeg("Uh,", 3500, 3700),  # 0.20s filler, gap 50ms -> fold
             ASRDataSeg("Well,", 3750, 3950),  # chained short filler, gap 50ms -> fold
             ASRDataSeg("it works cleanly.", 4000, 5200),
+            ASRDataSeg("Right,", 5300, 5450),  # comma filler -> fold
+            ASRDataSeg("Okay,", 5500, 5650),  # comma filler -> fold
+            ASRDataSeg("keep the record.", 5700, 7000),
         ]
         result = _merge_isolated_leading_fillers(segs)
         assert [s.text for s in result] == [
             "We finished the first pass.",
             "So, let's check the next step.",
             "Uh, Well, it works cleanly.",
+            "Right, Okay, keep the record.",
         ]
         assert result[1].start_time == 1600
         assert result[1].end_time == 3400
         assert result[2].start_time == 3500
         assert result[2].end_time == 5200
+        assert result[3].start_time == 5300
+        assert result[3].end_time == 7000
 
     def test_merge_isolated_leading_fillers_preserves_questions_gaps_and_budget(self):
-        # 1-word questions/exclamations must stay independent even at gap=0
+        # Any segment ending with explicit [!?！？] (even filler words like Right?/Okay?/So?)
+        # must stay independent even at gap=0
         question_segs = [
             ASRDataSeg("Why?", 0, 250),
             ASRDataSeg("Because the UI forces two steps.", 250, 1750),
@@ -727,6 +763,14 @@ class TestSubtitleSplitterDefaultsAndFillerPostPass:
             ASRDataSeg("It updates live.", 2000, 3000),
             ASRDataSeg("Stop!", 3050, 3250),
             ASRDataSeg("Do not merge yet.", 3250, 4200),
+            ASRDataSeg("Right?", 4300, 4450),
+            ASRDataSeg("No, keep the record.", 4450, 6100),
+            ASRDataSeg("Okay?", 6200, 6350),
+            ASRDataSeg("Yes, keep the record.", 6350, 7900),
+            ASRDataSeg("So?", 8000, 8150),
+            ASRDataSeg("Let's move on.", 8150, 9200),
+            ASRDataSeg('"Right?"', 9300, 9450),
+            ASRDataSeg("No, keep the record.", 9450, 10800),
         ]
         res_q = _merge_isolated_leading_fillers(question_segs)
         assert [(s.text, s.start_time, s.end_time) for s in res_q] == [
@@ -736,6 +780,14 @@ class TestSubtitleSplitterDefaultsAndFillerPostPass:
             ("It updates live.", 2000, 3000),
             ("Stop!", 3050, 3250),
             ("Do not merge yet.", 3250, 4200),
+            ("Right?", 4300, 4450),
+            ("No, keep the record.", 4450, 6100),
+            ("Okay?", 6200, 6350),
+            ("Yes, keep the record.", 6350, 7900),
+            ("So?", 8000, 8150),
+            ("Let's move on.", 8150, 9200),
+            ('"Right?"', 9300, 9450),
+            ("No, keep the record.", 9450, 10800),
         ]
 
         # Large gap (>350ms), long duration (>750ms), and over-budget (> max_words + 3) stay separate
