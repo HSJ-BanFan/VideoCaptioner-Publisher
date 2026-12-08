@@ -1,0 +1,29 @@
+{
+  "name": "bilingual-bar",
+  "description": "Crisp Chinese and English on translucent dark bars",
+  "mode": "ass",
+  "font_name": "Microsoft YaHei",
+  "font_size": 42.6666666667,
+  "primary_color": "#FFFFFF",
+  "outline_color": "#681C1410",
+  "back_color": "#681C1410",
+  "border_style": 3,
+  "outline_width": 5.3333333333,
+  "shadow": 0,
+  "bold": true,
+  "spacing": 0.8,
+  "margin_bottom": 28,
+  "margin_l": 40,
+  "margin_r": 40,
+  "wrap_style": 1,
+  "secondary": {
+    "font_name": "Segoe UI",
+    "font_size": 36,
+    "bold": true,
+    "color": "#F5ECE4",
+    "outline_color": "#681C1410",
+    "outline_width": 4,
+    "shadow": 0,
+    "spacing": 0.2666666667
+  }
+}

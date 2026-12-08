@@ -32,6 +32,8 @@ CONFIG_FILE = CONFIG_DIR / "config.toml"
 # Environment variable mappings: env var name → config dotted key
 # Supports both OpenAI standard names and VIDEOCAPTIONER_ prefixed names
 ENV_MAP: Dict[str, str] = {
+    "VIDEOCAPTIONER_PRODUCTION_MODE": "production.mode",
+    "VIDEOCAPTIONER_AUDIO_MIX_PRESET": "dubbing.audio_mix_preset",
     # OpenAI standard (most tools recognize these)
     "OPENAI_API_KEY": "llm.api_key",
     "OPENAI_BASE_URL": "llm.api_base",
@@ -63,6 +65,7 @@ ENV_MAP: Dict[str, str] = {
 }
 
 DEFAULTS: Dict[str, Any] = {
+    "production": {"mode": "", "dub": False},
     "llm": {
         "api_key": "",
         "api_base": "https://api.openai.com/v1",
@@ -235,14 +238,47 @@ def build_config(
     config = deepcopy(DEFAULTS)
     # Layer 1: config file
     file_config = load_config_file(config_path)
-    config = _deep_merge(config, file_config)
+    config = merge_production_layer(config, file_config)
     # Layer 2: environment variables
     env_config = load_env_overrides()
-    config = _deep_merge(config, env_config)
+    config = merge_production_layer(config, env_config)
     # Layer 3: CLI argument overrides
     if cli_overrides:
-        config = _deep_merge(config, cli_overrides)
+        config = merge_production_layer(config, cli_overrides)
     return config
+
+
+def merge_production_layer(config: dict, layer: dict) -> dict:
+    """Recipes supply defaults at their layer; explicit fields in that layer win."""
+    name = get(layer, "production.mode", "")
+    if name:
+        from videocaptioner.core.production.modes import get_production_mode
+        config = _deep_merge(config, get_production_mode(name).config_defaults())
+    dubbing = layer.get("dubbing", {})
+    preset = dubbing.get("audio_mix_preset")
+    if name or preset:
+        # Selecting a new recipe resets inherited explicit gains. Assign the
+        # empty mapping directly: recursive merging would retain its old keys.
+        config = {**config, "dubbing": {**config.get("dubbing", {}), "audio_mix_gains": {}}}
+    if preset and "audio_mode" not in dubbing:
+        from videocaptioner.core.dubbing.models import get_audio_mix_preset
+        keep_original = get_audio_mix_preset(preset).orig_weight > 0
+        config = _deep_merge(config, {"dubbing": {
+            "audio_mode": "duck" if keep_original else "replace",
+            "mix_original_audio": keep_original,
+        }})
+    if "audio_mode" in dubbing and "mix_original_audio" not in dubbing:
+        config = _deep_merge(config, {"dubbing": {
+            "mix_original_audio": dubbing["audio_mode"] in {"duck", "mix"},
+        }})
+    # Built-in legacy volume defaults are not explicit preset gain overrides.
+    gains = {}
+    for field, weight in (("original_audio_volume", "orig_weight"), ("dubbed_audio_volume", "dub_weight")):
+        if field in dubbing:
+            gains[weight] = dubbing[field]
+    if gains:
+        config = _deep_merge(config, {"dubbing": {"audio_mix_gains": gains}})
+    return _deep_merge(config, layer)
 
 
 def get(config: dict, key: str, default: Any = None) -> Any:

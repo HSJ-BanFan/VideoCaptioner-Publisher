@@ -1,10 +1,11 @@
 """style command -- list and manage subtitle style presets."""
 
+import json
 from argparse import Namespace
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
-from videocaptioner.core.subtitle.style_manager import StyleMode, list_styles
+from videocaptioner.core.subtitle.style_manager import StyleMode, list_styles, load_style
 
 
 def _get_styles_dir():
@@ -13,13 +14,20 @@ def _get_styles_dir():
 
 
 def run(args: Namespace, config: dict) -> int:
-    action = getattr(args, "style_action", None)
+    action = getattr(args, "style_action", None) or "list"
     if not action:
         output.error("No action specified. Use: videocaptioner style")
         return EXIT.USAGE_ERROR
 
     if action == "list":
         return _list(args)
+    if action == "show":
+        style = load_style(args.name)
+        if style is None:
+            output.error(f"Style preset not found: {args.name}")
+            return EXIT.USAGE_ERROR
+        print(json.dumps(style.to_json_dict(), ensure_ascii=False, indent=2))
+        return EXIT.SUCCESS
 
     output.error(f"Unknown action: {action}")
     return EXIT.USAGE_ERROR

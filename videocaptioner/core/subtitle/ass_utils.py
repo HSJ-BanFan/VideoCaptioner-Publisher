@@ -89,7 +89,7 @@ def parse_ass_info(ass_content: str) -> AssInfo:
                     style = AssStyle(
                         name=parts[field_map["Name"]],
                         font_name=parts[field_map["Fontname"]],
-                        font_size=int(parts[field_map["Fontsize"]]),
+                        font_size=round(float(parts[field_map["Fontsize"]])),
                         primary_color=(
                             parts[field_map.get("PrimaryColour", -1)]
                             if "PrimaryColour" in field_map

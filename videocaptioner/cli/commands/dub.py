@@ -145,6 +145,10 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         max_early_borrow_ms=int(get(config, "dubbing.max_early_borrow_ms", 450)),
         max_lookahead_push_ms=int(get(config, "dubbing.max_lookahead_push_ms", 650)),
         native_rate_resynthesis=bool(get(config, "dubbing.native_rate_resynthesis", True)),
+        audio_mode=get(config, "dubbing.audio_mode", "replace"),
+        audio_mix_preset=get(config, "dubbing.audio_mix_preset", None),
+        audio_mix_original_volume=get(config, "dubbing.audio_mix_gains.orig_weight", None),
+        audio_mix_dubbed_volume=get(config, "dubbing.audio_mix_gains.dub_weight", None),
     )
 
 
@@ -213,7 +217,7 @@ def _resolve_audio_mix(config: dict) -> tuple[bool, float]:
     if audio_mode == "mix":
         return True, explicit_volume
     if audio_mode == "duck":
-        return True, min(explicit_volume, 0.12)
+        return True, explicit_volume
     return explicit_mix, explicit_volume
 
 

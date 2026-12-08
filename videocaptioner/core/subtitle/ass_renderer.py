@@ -50,9 +50,6 @@ def _scale_ass_style(style_str: str, scale_factor: float) -> str:
     Returns:
         缩放后的 ASS 样式字符串
     """
-    if scale_factor == 1.0:
-        return style_str
-
     lines = style_str.split("\n")
     scaled_lines = []
 
@@ -61,13 +58,11 @@ def _scale_ass_style(style_str: str, scale_factor: float) -> str:
             parts = line.split(",")
             if len(parts) >= 23:
                 # parts[2]: Fontsize
-                parts[2] = str(int(float(parts[2]) * scale_factor))
-                # parts[13]: Spacing
-                parts[13] = str(float(parts[13]) * scale_factor)
-                # parts[16]: Outline
-                parts[16] = str(float(parts[16]) * scale_factor)
-                # parts[21]: MarginV (垂直间距)
-                parts[21] = str(int(float(parts[21]) * scale_factor))
+                parts[2] = str(round(float(parts[2]) * scale_factor))
+                for index in (13, 16, 17):  # spacing, outline, shadow
+                    parts[index] = f"{float(parts[index]) * scale_factor:.2f}".rstrip("0").rstrip(".")
+                for index in (19, 20, 21):  # horizontal and vertical margins
+                    parts[index] = str(round(float(parts[index]) * scale_factor))
                 line = ",".join(parts)
         scaled_lines.append(line)
 
@@ -363,8 +358,10 @@ def render_ass_video(
 
             while True:
                 output_line = process.stderr.readline()
-                if not output_line or (process.poll() is not None):
+                if not output_line:
                     break
+                if "fontselect:" in output_line:
+                    logger.info(output_line.strip())
                 if not progress_callback:
                     continue
 

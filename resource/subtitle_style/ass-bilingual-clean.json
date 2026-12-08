@@ -1,0 +1,28 @@
+{
+  "name": "bilingual-clean",
+  "description": "Crisp Chinese and English outline subtitles, approved clean-tech proportions",
+  "mode": "ass",
+  "font_name": "Microsoft YaHei",
+  "font_size": 44,
+  "primary_color": "#FFFFFF",
+  "outline_color": "#18181210",
+  "outline_width": 1.7333333333,
+  "shadow": 1.4666666667,
+  "back_color": "#88000000",
+  "bold": true,
+  "spacing": 0.9333333333,
+  "margin_bottom": 30,
+  "margin_l": 40,
+  "margin_r": 40,
+  "wrap_style": 1,
+  "secondary": {
+    "font_name": "Segoe UI",
+    "font_size": 37.3333333333,
+    "bold": true,
+    "color": "#D5DFE8",
+    "outline_color": "#20181210",
+    "outline_width": 1.3333333333,
+    "shadow": 1.2,
+    "spacing": 0.2666666667
+  }
+}
