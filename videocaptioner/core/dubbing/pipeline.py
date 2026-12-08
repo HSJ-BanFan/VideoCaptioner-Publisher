@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
@@ -92,6 +94,10 @@ def _spoken_units(text: str) -> float:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin_words = len(re.findall(r"[A-Za-z0-9]+", text))
     return cjk + latin_words * 1.5
+
+
+def _minimum_fitted_duration_ms(duration_ms: int, max_speed: float) -> int:
+    return math.ceil(Fraction(duration_ms) / Fraction(str(max_speed)))
 
 
 def _source_sentence_ends(segment: DubbingSegment) -> bool:
@@ -191,7 +197,6 @@ class _GroupPlan:
     borrowed_early_ms: int
     borrowed_push_ms: int
     effective_push_ms: int
-    tail_emergency: bool = False
 
 
 @dataclass
@@ -209,6 +214,8 @@ class DubbingPipeline:
     """Create a dubbed audio track, synced subtitle track, and optional muxed video."""
 
     def __init__(self, config: DubbingConfig):
+        if not math.isfinite(config.max_speed) or config.max_speed < 1.0:
+            raise ValueError("Dubbing hard speed limit must be finite and at least 1.0")
         self.config = config
         speech_config = SpeechProviderConfig(
             provider=config.provider,
@@ -572,8 +579,25 @@ class DubbingPipeline:
                 slack += max(0, nominal_timeline_end - following.end_ms)
         return int(slack)
 
+    def _group_gap_ms(self, groups: list[_PhraseGroup], i: int) -> int:
+        if i == len(groups) - 1:
+            return 0
+        grp, following = groups[i], groups[i + 1]
+        breath_gap_ms = max(25, self.config.min_inter_group_gap_ms)
+        tight_gap_ms = min(65, breath_gap_ms)
+        source_pause = max(0, following.start_ms - grp.end_ms)
+        if (
+            grp.segments[-1].source_text
+            and not _source_sentence_ends(grp.segments[-1])
+            and self._same_voice_identity(grp.segments[-1], following.segments[0])
+            and source_pause < 350
+        ):
+            return 25
+        return breath_gap_ms if source_pause >= breath_gap_ms else tight_gap_ms
+
     def _compute_group_plan(
         self, groups: list[_PhraseGroup], i: int, actual_cursor: int, nominal_timeline_end: int,
+        remaining_tail_ms: int = 0,
     ) -> _GroupPlan:
         grp = groups[i]
         last = i == len(groups) - 1
@@ -590,15 +614,7 @@ class DubbingPipeline:
         next_nom_s = groups[i + 1].start_ms if not last else nominal_timeline_end
         breath_gap_ms = max(25, self.config.min_inter_group_gap_ms)
         tight_gap_ms = min(65, breath_gap_ms)
-        source_pause = max(0, next_nom_s - nom_e)
-        req_gap = 0 if last else (breath_gap_ms if source_pause >= breath_gap_ms else tight_gap_ms)
-        if (
-            not last and grp.segments[-1].source_text
-            and not _source_sentence_ends(grp.segments[-1])
-            and self._same_voice_identity(grp.segments[-1], groups[i + 1].segments[0])
-            and source_pause < 350
-        ):
-            req_gap = 25
+        req_gap = self._group_gap_ms(groups, i)
 
         base_push = max(0, self.config.max_shift_ms)
         max_push = max(base_push, self.config.max_lookahead_push_ms)
@@ -610,12 +626,13 @@ class DubbingPipeline:
             max(natural_end, nom_e + effective_push - req_gap),
             groups[i + 1].end_ms - req_gap - 120,
         )
+        if not last and remaining_tail_ms:
+            hard_ceil = min(hard_ceil, nominal_timeline_end - req_gap - remaining_tail_ms)
         # The next-group reservation must also bound the natural allowance under pressure.
         natural_end = min(natural_end, hard_ceil)
         avail_natural = max(1, natural_end - placed_s)
         avail_push = max(1, hard_ceil - placed_s)
         factor = 1.0
-        emergency = False
         if self.config.fit_mode == "tempo" and nom_dur > 0:
             prior_speed = 1.0
             if grp.native_speed_factor > 1.0:
@@ -630,11 +647,8 @@ class DubbingPipeline:
                 factor = req_natural if req_natural <= remaining_comfort_cap else min(
                     remaining_max_speed, max(remaining_comfort_cap, grp.trimmed_duration_ms / avail_push),
                 )
-            if last and placed_s + grp.trimmed_duration_ms / max(1.0, factor) > nominal_timeline_end:
-                factor = min(2.0, grp.trimmed_duration_ms / max(1, nominal_timeline_end - placed_s))
-                emergency = True
         borrow_push = max(0, int(round(placed_s + grp.trimmed_duration_ms / max(1.0, factor) - natural_end)))
-        return _GroupPlan(int(placed_s), factor, req_gap, natural_end, hard_ceil, int(borrow_early), borrow_push, effective_push, emergency)
+        return _GroupPlan(int(placed_s), factor, req_gap, natural_end, hard_ceil, int(borrow_early), borrow_push, effective_push)
 
     def _synthesize_and_trim_group_at_speed(
         self, group: _PhraseGroup, work: Path, request_speed: float,
@@ -690,6 +704,8 @@ class DubbingPipeline:
                     detail["raw_cache_hit"] = replacement.raw_cache_hit
                     if not 0 < replacement.trimmed_duration_ms < original.initial_trimmed_duration_ms * 0.97:
                         raise ValueError("native audio did not shorten by more than 3 percent")
+                    if replacement.trimmed_duration_ms < _minimum_fitted_duration_ms(original.initial_trimmed_duration_ms, self.config.max_speed):
+                        raise ValueError("native audio exceeds the measured hard speed limit")
                     replacement.native_speed_factor = round(target, 4)
                     groups[i] = replacement
                     stats["accepted"] += 1
@@ -705,6 +721,53 @@ class DubbingPipeline:
         stats["wall_seconds"] = round(time.perf_counter() - started, 4)
         return stats
 
+    def _fit_group_audio(
+        self, grp: _PhraseGroup, plan: _GroupPlan, work: Path, tail_budget_ms: Optional[int],
+    ) -> tuple[str, int, float]:
+        """Fit using measured durations; neither native rate nor frame rounding may exceed the cap."""
+        baseline_ms = grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+        minimum_ms = _minimum_fitted_duration_ms(baseline_ms, self.config.max_speed)
+        if grp.trimmed_duration_ms < minimum_ms or (tail_budget_ms is not None and minimum_ms > tail_budget_ms):
+            raise ValueError(
+                f"group {grp.group_id} cannot fit the final timeline at the hard speed limit "
+                f"{self.config.max_speed:.2f}x without truncation"
+            )
+        max_atempo = math.floor(grp.trimmed_duration_ms / max(1, minimum_ms) * 10000) / 10000
+        speed = max(1.0, min(max_atempo, math.floor(plan.speed * 10000) / 10000))
+        deadzone_fits = plan.start_ms + grp.trimmed_duration_ms <= plan.hard_end_ms
+        if self.config.fit_mode == "none" or (abs(speed - 1.0) < 0.015 and deadzone_fits):
+            speed = 1.0
+
+        for _attempt in range(4):
+            if speed == 1.0:
+                fitted_path = grp.trimmed_path
+            else:
+                fit_hash = hashlib.sha256(f"{grp.trimmed_path}|{speed:.4f}".encode("utf-8")).hexdigest()[:12]
+                fitted_path = str(work / f"fit_{grp.group_id:04d}_{fit_hash}.wav")
+                change_tempo(grp.trimmed_path, fitted_path, speed)
+            measured_ms = get_audio_duration_ms(fitted_path)
+            if measured_ms >= minimum_ms and (tail_budget_ms is None or measured_ms <= tail_budget_ms):
+                return fitted_path, measured_ms, speed
+            if speed == 1.0:
+                break
+            if measured_ms < minimum_ms:
+                corrected = math.floor(speed * measured_ms / max(1, minimum_ms) * 10000) / 10000
+            else:
+                assert tail_budget_ms is not None
+                corrected = math.ceil(speed * measured_ms / max(1, tail_budget_ms) * 10000) / 10000
+            corrected = max(1.0, min(max_atempo, corrected))
+            if corrected == speed:
+                break
+            speed = corrected
+
+        # The unchanged native/original audio is a safe fallback when no tail budget is at risk.
+        if tail_budget_ms is None and grp.trimmed_duration_ms >= minimum_ms:
+            return grp.trimmed_path, grp.trimmed_duration_ms, 1.0
+        raise ValueError(
+            f"group {grp.group_id} cannot fit the final timeline at the hard speed limit "
+            f"{self.config.max_speed:.2f}x without truncation after measured tempo fitting"
+        )
+
     def _schedule_and_fit_groups(self, groups: list[_PhraseGroup], work: Path) -> list[str]:
         warnings: list[str] = []
         if not groups:
@@ -712,50 +775,23 @@ class DubbingPipeline:
 
         n = len(groups)
         nominal_timeline_end = max(g.end_ms for g in groups)
+        tail_required = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            baseline_ms = groups[i].initial_trimmed_duration_ms or groups[i].trimmed_duration_ms
+            tail_required[i] = (
+                _minimum_fitted_duration_ms(baseline_ms, self.config.max_speed)
+                + self._group_gap_ms(groups, i) + tail_required[i + 1]
+            )
 
         # Single-pass exact scheduling using real post-atempo durations (eliminates cumulative cursor drift)
         actual_cursor = 0
         for i, grp in enumerate(groups):
-            plan = self._compute_group_plan(groups, i, actual_cursor, nominal_timeline_end)
+            plan = self._compute_group_plan(groups, i, actual_cursor, nominal_timeline_end, tail_required[i + 1])
             placed_s = plan.start_ms
             grp.placed_start_ms = placed_s
             grp.borrowed_early_ms = plan.borrowed_early_ms
-            grp.atempo_factor = round(plan.speed, 4)
-            if plan.tail_emergency:
-                warnings.append(f"group {grp.group_id} requires emergency tail tempo above comfort ceiling")
-
-            deadzone_fits = placed_s + grp.trimmed_duration_ms <= plan.hard_end_ms
-            if self.config.fit_mode == "none" or (abs(grp.atempo_factor - 1.0) < 0.015 and deadzone_fits):
-                grp.atempo_factor = 1.0
-                grp.fitted_path = grp.trimmed_path
-            else:
-                fit_hash = hashlib.sha256(
-                    f"{grp.trimmed_path}|{grp.atempo_factor:.4f}".encode("utf-8")
-                ).hexdigest()[:12]
-                fit_path = work / f"fit_{grp.group_id:04d}_{fit_hash}.wav"
-                change_tempo(grp.trimmed_path, str(fit_path), grp.atempo_factor)
-                grp.fitted_path = str(fit_path)
-
-            grp.fitted_duration_ms = get_audio_duration_ms(grp.fitted_path)
-            # Guard final group against atempo frame-rounding past nominal_timeline_end
-            if (
-                i == n - 1
-                and self.config.fit_mode == "tempo"
-                and placed_s + grp.fitted_duration_ms > nominal_timeline_end
-            ):
-                needed = min(
-                    max(2.0, self.config.max_speed),
-                    max(grp.atempo_factor + 0.01, grp.trimmed_duration_ms / max(1, nominal_timeline_end - placed_s - 25)),
-                )
-                grp.atempo_factor = round(needed, 4)
-                fit_path = work / f"fit_{grp.group_id:04d}_endguard.wav"
-                change_tempo(grp.trimmed_path, str(fit_path), grp.atempo_factor)
-                grp.fitted_path = str(fit_path)
-                grp.fitted_duration_ms = get_audio_duration_ms(grp.fitted_path)
-                if grp.atempo_factor > self.config.max_speed and not plan.tail_emergency:
-                    warnings.append(f"group {grp.group_id} requires emergency tail tempo above comfort ceiling")
-                if placed_s + grp.fitted_duration_ms > nominal_timeline_end:
-                    raise ValueError(f"group {grp.group_id} cannot fit the final timeline without truncation at the emergency speed ceiling")
+            tail_budget = nominal_timeline_end - placed_s if i == n - 1 and self.config.fit_mode == "tempo" else None
+            grp.fitted_path, grp.fitted_duration_ms, grp.atempo_factor = self._fit_group_audio(grp, plan, work, tail_budget)
 
             grp.actual_start_ms = int(placed_s)
             grp.actual_end_ms = grp.actual_start_ms + grp.fitted_duration_ms

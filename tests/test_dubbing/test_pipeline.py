@@ -67,7 +67,7 @@ def test_native_speed_budget_prevents_stacked_atempo(tmp_path, monkeypatch):
     pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
     warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert groups[0].atempo_factor <= 1.02
-    assert groups[0].effective_speed_factor <= 1.42
+    assert groups[0].effective_speed_factor <= 1.4
     assert 0 < groups[0].borrowed_push_ms <= 650
     assert not warnings
     assert groups[0].actual_end_ms <= groups[1].actual_start_ms
@@ -98,6 +98,7 @@ def test_dense_native_groups_preserve_nonoverlap_and_final_tail(tmp_path, monkey
     assert groups[-1].actual_end_ms <= 12000
     assert max(g.atempo_factor for g in groups[:-1]) <= 1.05
     assert all(g.fitted_duration_ms == round(g.trimmed_duration_ms / g.atempo_factor) for g in groups)
+    assert all(g.initial_trimmed_duration_ms / g.fitted_duration_ms <= 1.4 for g in groups)
 
 
 @pytest.mark.parametrize("initial,trimmed,native,expected", [(4648, 3348, 1.4, 1.008), (0, 3348, 1.4, 1.0)])
@@ -121,14 +122,55 @@ def test_no_slack_pressure_retains_push_reservation(tmp_path, monkeypatch):
     assert groups[-1].actual_end_ms <= 6600
 
 
-def test_final_group_emergency_is_bounded_and_cannot_overflow(tmp_path, monkeypatch):
+def test_final_group_cannot_bypass_hard_speed_limit(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1000, 1800)]
     _arithmetic_audio(monkeypatch, groups)
     pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
-    warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
-    assert 1.4 < groups[0].atempo_factor <= 2.0
+    with pytest.raises(ValueError, match="hard speed limit"):
+        pipeline._schedule_and_fit_groups(groups, tmp_path)
+
+
+def test_measured_atempo_rounding_respects_speed_and_tail_limits(tmp_path, monkeypatch):
+    groups = [_pacing_group(1, 0, 1000, 1400)]
+    durations = {groups[0].trimmed_path: 1400}
+
+    def fit(source, output, speed):
+        # Real ffmpeg frames can produce shorter audio than duration / requested speed.
+        durations[output] = round(durations[source] / speed) - 8
+
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.change_tempo", fit)
+    monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.get_audio_duration_ms", lambda path: durations[path])
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert groups[0].initial_trimmed_duration_ms / groups[0].fitted_duration_ms <= 1.4
     assert groups[0].actual_end_ms <= 1000
-    assert any("emergency tail" in w for w in warnings)
+
+
+def test_overfast_native_audio_falls_back_without_another_synthesis(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    groups = [_pacing_group(1, 0, 3600, 5000), _pacing_group(2, 3600, 10000, 1000)]
+    original = groups[0]
+    replacement = replace(original, trimmed_duration_ms=3000, trimmed_path="overfast.wav")
+    requests = []
+
+    def native(group, work, speed):
+        requests.append(speed)
+        return replacement
+
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    monkeypatch.setattr(pipeline, "_synthesize_and_trim_group_at_speed", native)
+    stats = pipeline._apply_native_rate_resynthesis(groups, tmp_path)
+    assert len(requests) == 1
+    assert stats["accepted"] == 0
+    assert stats["fallback_to_atempo"] == 1
+    assert "hard speed limit" in stats["groups"][0]["reason"]
+    assert groups[0] is original
+    _arithmetic_audio(monkeypatch, groups)
+    pipeline._schedule_and_fit_groups(groups, tmp_path)
+    assert all(g.initial_trimmed_duration_ms / g.fitted_duration_ms <= 1.4 for g in groups)
+    assert groups[0].actual_end_ms <= groups[1].actual_start_ms
+    assert groups[-1].actual_end_ms <= 10000
 
 
 def test_impossible_tail_fails_without_truncating_audio(tmp_path, monkeypatch):
@@ -136,6 +178,12 @@ def test_impossible_tail_fails_without_truncating_audio(tmp_path, monkeypatch):
     _arithmetic_audio(monkeypatch, groups)
     with pytest.raises(ValueError, match="without truncation"):
         DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))._schedule_and_fit_groups(groups, tmp_path)
+
+
+@pytest.mark.parametrize("limit", [0.99, float("nan"), float("inf")])
+def test_invalid_hard_speed_limit_is_rejected(limit):
+    with pytest.raises(ValueError, match="hard speed limit"):
+        DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=limit))
 
 
 def test_residual_deadzone_skips_atempo_when_borrowing_absorbs_rounding(tmp_path, monkeypatch):
@@ -168,13 +216,13 @@ class NativeRateSynthesizer:
         return SynthesisResult(request.output_path, "fake", "wav", {}, boundaries)
 
 
-@pytest.mark.parametrize("slot,method", [(4000, "native_rate"), (3000, "native_rate+atempo")])
+@pytest.mark.parametrize("slot,method", [(4000, "native_rate"), (3700, "native_rate+atempo")])
 def test_native_word_boundaries_use_only_residual_atempo(tmp_path, monkeypatch, slot, method):
     text = "今天我想跟大家分享一种全新规划方法，能够让智能体稳定完成任意规模的任务。"
-    synth = NativeRateSynthesizer()
+    synth = NativeRateSynthesizer(native=3800)
     monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
     srt = tmp_path / "in.srt"
-    srt.write_text(f"1\n00:00:00,000 --> 00:00:0{slot // 1000},000\n{text}\n", encoding="utf-8")
+    srt.write_text(f"1\n00:00:00,000 --> 00:00:0{slot // 1000},{slot % 1000:03d}\n{text}\n", encoding="utf-8")
     out = tmp_path / "dub.wav"
     result = DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False)).run(str(srt), str(out))
     report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
@@ -183,7 +231,7 @@ def test_native_word_boundaries_use_only_residual_atempo(tmp_path, monkeypatch, 
     assert synth.calls[0].speed is None and synth.calls[1].speed >= 1.15
     assert grp["speed_method"] == method
     assert grp["initial_trimmed_duration_ms"] == 5000
-    assert grp["trimmed_duration_ms"] == 3500
+    assert grp["trimmed_duration_ms"] == 3800
     assert grp["effective_speed_factor"] == round(5000 / grp["fitted_duration_ms"], 4)
     assert grp["speed_factor"] == grp["atempo_factor"]
     assert result.segments[0].speed_factor == grp["effective_speed_factor"]
@@ -251,6 +299,7 @@ def test_native_candidate_threshold_and_cached_rate_reuse(tmp_path, monkeypatch,
 
 
 def test_native_resynthesis_uses_concurrent_single_pass(tmp_path, monkeypatch):
+    import math
     import threading
 
     barrier = threading.Barrier(2)
@@ -264,7 +313,7 @@ def test_native_resynthesis_uses_concurrent_single_pass(tmp_path, monkeypatch):
 
         calls.append((grp.group_id, speed))
         barrier.wait(timeout=5)
-        return replace(grp, trimmed_duration_ms=round(grp.trimmed_duration_ms / speed))
+        return replace(grp, trimmed_duration_ms=math.ceil(grp.trimmed_duration_ms / speed))
 
     monkeypatch.setattr(pipeline, "_synthesize_and_trim_group_at_speed", synthesize)
     stats = pipeline._apply_native_rate_resynthesis(groups, tmp_path)

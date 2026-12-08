@@ -201,8 +201,6 @@ def _resolve_timing(config: dict) -> tuple[FitMode, float]:
     fit_mode: FitMode = "tempo" if explicit_fit not in {"tempo", "none"} else explicit_fit
     if timing == "natural":
         return fit_mode, min(explicit_max_speed, 1.25)
-    if timing == "strict":
-        return fit_mode, max(explicit_max_speed, 2.0)
     return fit_mode, explicit_max_speed
 
 

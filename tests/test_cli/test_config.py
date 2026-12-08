@@ -28,7 +28,7 @@ def test_default_dubbing_uses_keyless_edge_tts():
     assert DEFAULTS["dubbing"]["native_rate_resynthesis"] is True
 
 
-@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 2.0), ("natural", 1.25)])
+@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 1.4), ("natural", 1.25)])
 def test_pacing_timing_config_defaults(timing, expected):
     from videocaptioner.cli.commands.dub import _build_dubbing_config
 

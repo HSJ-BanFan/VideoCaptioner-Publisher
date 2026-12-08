@@ -73,7 +73,7 @@ class DubbingConfig:
     speaker_profiles: dict[str, SpeakerProfile] = field(default_factory=dict)
     style_prompt: str = ""
     fit_mode: FitMode = "tempo"
-    max_speed: float = 1.40
+    max_speed: float = 1.40  # Hard effective shortening limit, including native rate and atempo.
     target_padding_ms: int = 80
     merge_phrases: bool = True
     trim_silence: bool = True
