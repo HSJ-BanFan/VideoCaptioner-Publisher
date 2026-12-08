@@ -28,6 +28,7 @@ class DubbingSegment:
     end_ms: int
     text: str
     speaker: str = "default"
+    source_text: str = ""
     voice: Optional[str] = None
     style_prompt: Optional[str] = None
     clone_audio_path: Optional[str] = None
@@ -36,6 +37,10 @@ class DubbingSegment:
     fitted_path: str = ""
     synthesized_duration_ms: int = 0
     fitted_duration_ms: int = 0
+    dubbed_start_ms: int = 0
+    dubbed_end_ms: int = 0
+    group_id: int = 0
+    boundary_source: str = ""
     rewritten_text: Optional[str] = None
     speed_factor: float = 1.0
     warning: Optional[str] = None
@@ -68,8 +73,13 @@ class DubbingConfig:
     speaker_profiles: dict[str, SpeakerProfile] = field(default_factory=dict)
     style_prompt: str = ""
     fit_mode: FitMode = "tempo"
-    max_speed: float = 1.35
+    max_speed: float = 1.40  # Hard effective shortening limit, including native rate and atempo.
     target_padding_ms: int = 80
+    merge_phrases: bool = True
+    trim_silence: bool = True
+    min_inter_group_gap_ms: int = 140
+    max_group_duration_ms: int = 6200
+    max_shift_ms: int = 220
     rewrite_too_long: bool = False
     rewrite_threshold: float = 1.15
     llm_api_key: str = ""
@@ -78,6 +88,13 @@ class DubbingConfig:
     mix_original_audio: bool = False
     original_audio_volume: float = 0.25
     dubbed_audio_volume: float = 1.0
+    display_max_cjk: int = 24
+    display_soft_tolerance: int = 2
+    max_early_borrow_ms: int = 450
+    max_lookahead_push_ms: int = 650
+    native_rate_resynthesis: bool = True
+    native_rate_min_speed: float = 1.15
+    native_rate_max_speed: float = 1.40
 
 
 @dataclass
@@ -89,3 +106,4 @@ class DubbingResult:
     segments: list[DubbingSegment]
     duration_ms: int
     warnings: list[str] = field(default_factory=list)
+    subtitle_path: Optional[Path] = None

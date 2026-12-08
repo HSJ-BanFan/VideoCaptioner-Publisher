@@ -52,7 +52,9 @@ else:
 ASSETS_PATH = RESOURCE_PATH / "assets"
 TRANSLATIONS_PATH = RESOURCE_PATH / "translations"
 
-# Writable user data. Keep generated/downloaded files out of frozen bundles and
+_APPDATA_ENV = os.getenv("VIDEOCAPTIONER_APPDATA_PATH", "").strip()
+if _APPDATA_ENV:
+    APPDATA_PATH = Path(_APPDATA_ENV)
 # package directories so app upgrades are just replacing the program files.
 if _IS_DEV:
     BIN_PATH = RESOURCE_PATH / "bin"

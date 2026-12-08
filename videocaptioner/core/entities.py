@@ -21,6 +21,10 @@ class SubtitleProcessData:
     original_text: str
     translated_text: str = ""
     optimized_text: str = ""
+    raw_text: str = ""
+    start_time: int = 0
+    end_time: int = 0
+    chapter_index: int = 0
 
 
 class SupportedAudioFormats(Enum):

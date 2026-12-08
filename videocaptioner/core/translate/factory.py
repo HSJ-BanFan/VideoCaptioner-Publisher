@@ -5,6 +5,7 @@ from typing import Callable, Optional
 from videocaptioner.core.translate.base import BaseTranslator
 from videocaptioner.core.translate.bing_translator import BingTranslator
 from videocaptioner.core.translate.deeplx_translator import DeepLXTranslator
+from videocaptioner.core.translate.glossary import VideoContextBundle
 from videocaptioner.core.translate.google_translator import GoogleTranslator
 from videocaptioner.core.translate.llm_translator import LLMTranslator
 from videocaptioner.core.translate.types import TargetLanguage, TranslatorType
@@ -26,6 +27,12 @@ class TranslatorFactory:
         custom_prompt: str = "",
         is_reflect: bool = False,
         update_callback: Optional[Callable] = None,
+        *,
+        echo_anchoring: bool = False,
+        enable_targeted_repair: bool = False,
+        context_bundle: Optional[VideoContextBundle] = None,
+        max_repair_ratio: float = 0.05,
+        include_slot_durations: bool = False,
     ) -> BaseTranslator:
         """创建翻译器实例"""
         try:
@@ -42,6 +49,11 @@ class TranslatorFactory:
                     custom_prompt=custom_prompt,
                     is_reflect=is_reflect,
                     update_callback=update_callback,
+                    echo_anchoring=echo_anchoring,
+                    enable_targeted_repair=enable_targeted_repair,
+                    context_bundle=context_bundle,
+                    max_repair_ratio=max_repair_ratio,
+                    include_slot_durations=include_slot_durations,
                 )
             elif translator_type == TranslatorType.GOOGLE:
                 batch_num = 5
@@ -69,6 +81,8 @@ class TranslatorFactory:
                     timeout=20,
                     update_callback=update_callback,
                 )
+            else:
+                raise ValueError(f"Unsupported translator type: {translator_type}")
         except Exception as e:
             logger.error(f"Failed to create translator: {str(e)}")
             raise

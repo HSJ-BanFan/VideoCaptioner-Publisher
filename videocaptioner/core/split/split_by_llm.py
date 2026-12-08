@@ -30,9 +30,7 @@ def split_by_llm(
         断句后的文本列表
     """
     try:
-        return _split_with_agent_loop(
-            text, model, max_word_count_cjk, max_word_count_english
-        )
+        return _split_with_agent_loop(text, model, max_word_count_cjk, max_word_count_english)
     except Exception as e:
         logger.error(f"Sentence splitting failed: {e}")
         return [text]
@@ -52,16 +50,12 @@ def _split_with_agent_loop(
         max_word_count_english=max_word_count_english,
     )
 
-    user_prompt = (
-        f"Please use multiple <br> tags to separate the following sentence:\n{text}"
-    )
+    user_prompt = f"Please use multiple <br> tags to separate the following sentence:\n{text}"
 
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-
-    last_result = None
 
     for step in range(MAX_STEPS):
         response = call_llm(
@@ -75,11 +69,8 @@ def _split_with_agent_loop(
         # 解析结果
         result_text_cleaned = re.sub(r"\n+", "", result_text)
         split_result = [
-            segment.strip()
-            for segment in result_text_cleaned.split("<br>")
-            if segment.strip()
+            segment.strip() for segment in result_text_cleaned.split("<br>") if segment.strip()
         ]
-        last_result = split_result
 
         # 验证结果
         is_valid, error_message = _validate_split_result(
@@ -104,7 +95,8 @@ def _split_with_agent_loop(
             }
         )
 
-    return last_result if last_result else [text]
+    logger.warning("All split attempts failed validation; preserving source for rule fallback")
+    return [text]
 
 
 def _validate_split_result(
@@ -121,20 +113,24 @@ def _validate_split_result(
     if not split_result:
         return False, "No segments found. Split the text with <br> tags."
 
-    # 检查内容是否被修改（使用difflib精确定位差异）
-    original_cleaned = re.sub(r"\s+", " ", original_text)
+    # 检查内容是否被修改（使用difflib精确定位差异，允许标点旁纯空白规范化差异）
+    def _norm_punct_ws(s: str) -> str:
+        s = re.sub(r"\s+", " ", s).strip()
+        return re.sub(r"\s*([,.;:?!，。！？；：\"'“”‘’()\[\]{}（）【】《》「」『』—…-])\s*", r"\1", s)
+
+    original_cleaned = _norm_punct_ws(original_text)
     text_is_cjk = is_mainly_cjk(original_cleaned)
 
     merged_char = "" if text_is_cjk else " "
     merged = merged_char.join(split_result)
-    merged_cleaned = re.sub(r"\s+", " ", merged)
+    merged_cleaned = _norm_punct_ws(merged)
 
     # 使用SequenceMatcher计算相似度和差异
-    matcher = difflib.SequenceMatcher(None, original_cleaned, merged_cleaned)
+    matcher = difflib.SequenceMatcher(None, original_cleaned, merged_cleaned, autojunk=False)
     similarity_ratio = matcher.ratio()
 
-    # 允许98%以上的相似度（容忍少量标点或空格差异）
-    if similarity_ratio < 0.96:
+    # Similarity is diagnostic; permitted punctuation whitespace is already normalized.
+    if original_cleaned != merged_cleaned:
         differences = []
         context_size = 5 if text_is_cjk else 20
 
@@ -147,20 +143,12 @@ def _validate_split_result(
 
                 new_part = merged_cleaned[b0:b1]
 
-                if orig_part.isspace() or new_part.isspace():
-                    continue
-
-                differences.append(
-                    f"...{before}[{orig_part}]{after}... → changed to [{new_part}]"
-                )
+                differences.append(f"...{before}[{orig_part}]{after}... → changed to [{new_part}]")
 
             elif opcode == "delete":
                 before = original_cleaned[max(0, a0 - context_size) : a0]
                 deleted_part = original_cleaned[a0:a1]
                 after = original_cleaned[a1 : a1 + context_size]
-
-                if deleted_part.isspace():
-                    continue
 
                 differences.append(f"...{before}[{deleted_part}]{after}... → deleted")
 
@@ -170,19 +158,14 @@ def _validate_split_result(
                 inserted_part = merged_cleaned[b0:b1]
                 after = merged_cleaned[b1 : b1 + context_size]
 
-                if inserted_part.isspace():
-                    continue
-
                 differences.append(
                     f"Wrongly inserted [{inserted_part}] between '...{before}' and '{after}...'"
                 )
 
         if differences:
             error_msg = f"Content modified (similarity: {similarity_ratio:.1%}):\n"
-            error_msg += "\n".join(f"- {diff}" for diff in differences)
-            error_msg += (
-                "\nKeep original text unchanged, only insert <br> between words."
-            )
+            error_msg += "\n".join(f"- {diff}" for diff in differences[:5])
+            error_msg += "\nKeep original text unchanged, only insert <br> between words."
             return False, error_msg
 
     # 检查每段长度是否超限

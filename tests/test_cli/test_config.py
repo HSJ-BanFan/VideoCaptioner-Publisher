@@ -21,6 +21,48 @@ def test_default_dubbing_uses_keyless_edge_tts():
     assert DEFAULTS["dubbing"]["preset"] == "edge-cn-female"
     assert DEFAULTS["dubbing"]["api_key"] == ""
     assert DEFAULTS["dubbing"]["voice"] == "zh-CN-XiaoxiaoNeural"
+    assert DEFAULTS["dubbing"]["display_max_cjk"] == 24
+    assert DEFAULTS["dubbing"]["max_speed"] == 1.40
+    assert DEFAULTS["dubbing"]["max_early_borrow_ms"] == 450
+    assert DEFAULTS["dubbing"]["max_lookahead_push_ms"] == 650
+    assert DEFAULTS["dubbing"]["native_rate_resynthesis"] is True
+
+
+@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 1.4), ("natural", 1.25)])
+def test_pacing_timing_config_defaults(timing, expected):
+    from videocaptioner.cli.commands.dub import _build_dubbing_config
+
+    cfg = _build_dubbing_config(build_config(cli_overrides={"dubbing": {"timing": timing}}), {})
+    assert cfg.max_speed == expected
+    assert cfg.max_early_borrow_ms == 450
+    assert cfg.max_lookahead_push_ms == 650
+    assert cfg.native_rate_resynthesis is True
+
+
+def test_v13_subtitle_and_translate_defaults():
+    sub = DEFAULTS["subtitle"]
+    assert sub["optimize"] is True
+    assert sub["sentence_first"] is False
+    assert sub["max_word_count_cjk"] == 26
+    assert sub["max_word_count_english"] == 20
+    assert sub["display_split"] is False
+    assert sub["display_max_cjk"] == 24
+    assert sub["max_sentence_words_english"] == 28
+    assert sub["max_sentence_chars_cjk"] == 42
+    assert sub["max_sentence_duration_ms"] == 10000
+
+    tr = DEFAULTS["translate"]
+    assert tr["auto_glossary"] is True
+    assert tr["glossary_file"] == ""
+    assert tr["metadata_file"] == ""
+    assert tr["context_file"] == ""
+    assert tr["chapter_minutes"] == 15
+    assert tr["echo_anchoring"] is True
+    assert tr["targeted_repair"] is True
+    assert tr["max_repair_ratio"] == 0.05
+    assert tr["pacing_hint"] is True
+    assert "speed_trim_threshold" not in tr
+    assert "speed_trim_min_slot_ms" not in tr
 
 
 class TestDeepMerge:
@@ -95,6 +137,13 @@ class TestParseValue:
         # Key not in DEFAULTS → stays string
         assert _parse_value("anything", "unknown.key") == "anything"
 
+    def test_v13_typed_values(self):
+        assert _parse_value("0.08", "translate.max_repair_ratio") == pytest.approx(0.08)
+        assert _parse_value("20", "translate.chapter_minutes") == 20
+        assert _parse_value("true", "subtitle.display_split") is True
+        assert _parse_value("0", "dubbing.display_max_cjk") == 0
+        assert isinstance(_parse_value("0", "dubbing.display_max_cjk"), int)
+
 
 class TestTomlValue:
     def test_bool(self):
@@ -162,3 +211,12 @@ class TestBuildConfig:
         assert overrides["dubbing"]["tts_workers"] == 3
         assert overrides["dubbing"]["rewrite_too_long"] is True
         assert overrides["dubbing"]["mix_original_audio"] is False
+
+    def test_env_glossary_file_override(self, monkeypatch):
+        monkeypatch.setenv("VIDEOCAPTIONER_GLOSSARY_FILE", "/tmp/domain_terms.csv")
+
+        overrides = load_env_overrides()
+        assert overrides["translate"]["glossary_file"] == "/tmp/domain_terms.csv"
+
+        config = build_config()
+        assert config["translate"]["glossary_file"] == "/tmp/domain_terms.csv"

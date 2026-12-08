@@ -1,6 +1,7 @@
 """process command — full pipeline: transcribe → optimize → translate → synthesize/dub."""
 
 from argparse import Namespace
+from copy import deepcopy
 from pathlib import Path
 
 from videocaptioner.cli import exit_codes as EXIT
@@ -13,9 +14,17 @@ def run(args: Namespace, config: dict) -> int:
     verbose = getattr(args, "verbose", False)
     quiet = getattr(args, "quiet", False)
 
-    no_optimize = not get(config, "subtitle.optimize", True)
-    no_translate = not get(config, "subtitle.translate", False)
-    no_split = not get(config, "subtitle.split", True)
+    want_optimize = bool(get(config, "subtitle.optimize", True))
+    if getattr(args, "optimize", False):
+        want_optimize = True
+    if getattr(args, "no_optimize", False):
+        want_optimize = False
+    no_optimize = not want_optimize
+
+    no_translate = not bool(get(config, "subtitle.translate", False))
+    no_split = not bool(get(config, "subtitle.split", True))
+    if getattr(args, "no_split", False):
+        no_split = True
     no_synthesize = getattr(args, "no_synthesize", False)
     do_dub = getattr(args, "dub", False) or getattr(args, "dub_only", False)
     if getattr(args, "dub_only", False):
@@ -24,6 +33,8 @@ def run(args: Namespace, config: dict) -> int:
     # If user specified --translator or --target-language, enable translation
     if getattr(args, "translator", None) or getattr(args, "target_language", None):
         no_translate = False
+    if getattr(args, "no_translate", False):
+        no_translate = True
 
     # URL input not yet supported
     is_url = input_path.startswith("http://") or input_path.startswith("https://")
@@ -69,18 +80,46 @@ def run(args: Namespace, config: dict) -> int:
     total_steps = 2 + (0 if no_synthesize else 1) + (1 if do_dub else 0)
     current_step = 1
     final_output_path = _resolve_final_output_path(out_arg, out_dir, path, do_dub, no_synthesize, is_audio_input)
+    is_subtitle_only = no_synthesize and not do_dub
+    explicit_subtitle_out = _resolve_explicit_subtitle_output(out_arg) if is_subtitle_only else None
+    if explicit_subtitle_out is not None:
+        if explicit_subtitle_out.resolve() == path.resolve():
+            output.error(f"Output path must not overwrite input file: {explicit_subtitle_out}")
+            return EXIT.USAGE_ERROR
+        from videocaptioner.cli.validators import validate_output_format
+        err = validate_output_format(explicit_subtitle_out)
+        if err is not None:
+            return err
+    elif not is_subtitle_only and Path(final_output_path).resolve() == path.resolve():
+        output.error(f"Output path must not overwrite input file: {final_output_path}")
+        return EXIT.USAGE_ERROR
+
     dubbed_video_path: str | None = None
 
     # Step 1: Transcribe
     if not quiet:
         output.info(f"Step {current_step}/{total_steps}: Transcribing...")
-    subtitle_path = str(out_dir / f"{path.stem}.srt")
 
-    # Word timestamps are useful for semantic splitting/optimization, but bad for
-    # direct dubbing because they create word-level TTS fragments.
-    need_word_ts = not (no_optimize and no_split)
+    # Word timestamps are useful for semantic splitting/optimization in Step 2,
+    # but must NOT be requested when Step 2 is skipped (otherwise raw word cues
+    # would leak straight into dubbing/synthesis).
+    will_run_subtitle = not no_optimize or not no_translate
+    need_word_ts = will_run_subtitle and not (no_optimize and no_split)
+    out_fmt = get(config, "output.format", "srt")
+
+    if explicit_subtitle_out is not None and not will_run_subtitle:
+        subtitle_path = str(explicit_subtitle_out)
+        tr_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+    else:
+        default_sub_ext = out_fmt if (is_subtitle_only and not will_run_subtitle) else "srt"
+        candidate_sub = out_dir / f"{path.stem}.{default_sub_ext}"
+        if explicit_subtitle_out is not None and candidate_sub.resolve() == explicit_subtitle_out.resolve():
+            candidate_sub = out_dir / f"{path.stem}_asr.srt"
+        subtitle_path = str(candidate_sub)
+        tr_format = default_sub_ext
+
     tr_args = Namespace(
-        input=str(path), output=subtitle_path, format="srt", word_timestamps=need_word_ts,
+        input=str(path), output=subtitle_path, format=tr_format, word_timestamps=need_word_ts,
         verbose=verbose, quiet=quiet, config=getattr(args, "config", None),
         asr=getattr(args, "asr", None), language=getattr(args, "language", None),
         fw_model=None, fw_device=None, fw_vad_method=None, fw_vad_threshold=None,
@@ -96,23 +135,72 @@ def run(args: Namespace, config: dict) -> int:
     current_step += 1
 
     # Step 2: Subtitle (optimize + translate)
-    if not no_optimize or not no_translate:
+    if will_run_subtitle:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Processing subtitles...")
 
-        processed_path = str(out_dir / f"{path.stem}_processed.srt")
+        if explicit_subtitle_out is not None:
+            processed_path = str(explicit_subtitle_out)
+            sub_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+        elif do_dub:
+            # Preserve both original_subtitle (source_text) and spoken Chinese punctuation (。？！)
+            # in JSON so DubbingPipeline never loses sentence boundaries.
+            processed_path = str(out_dir / f"{path.stem}_processed.json")
+            sub_format = "json"
+        else:
+            processed_ext = out_fmt if is_subtitle_only else "srt"
+            processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
+            sub_format = out_fmt
+        resolved_metadata_file = str(
+            getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or ""
+        )
+        if not resolved_metadata_file:
+            candidate_info = path.with_suffix(".info.json")
+            if candidate_info.exists():
+                resolved_metadata_file = str(candidate_info)
+
+        # Dubbing always needs intact natural sentences; post-WordBoundary splitting happens in dub.
+        effective_display_split = False if do_dub else bool(
+            getattr(args, "display_split", False) or get(config, "subtitle.display_split", False)
+        )
+        sub_config = deepcopy(config)
+        sub_config.setdefault("subtitle", {})["display_split"] = effective_display_split
+        if do_dub and explicit_subtitle_out is None:
+            sub_config.setdefault("output", {})["format"] = "json"
+        if resolved_metadata_file:
+            sub_config.setdefault("translate", {})["metadata_file"] = resolved_metadata_file
+
         sub_args = Namespace(
-            input=subtitle_path, output=processed_path,
-            format=get(config, "output.format", "srt"),
-            no_optimize=no_optimize, no_translate=no_translate, no_split=no_split,
-            verbose=verbose, quiet=quiet, config=getattr(args, "config", None),
+            input=subtitle_path,
+            output=processed_path,
+            format=sub_format,
+            optimize=not no_optimize,
+            no_optimize=no_optimize,
+            no_translate=no_translate,
+            no_split=no_split,
+            sentence_first=getattr(args, "sentence_first", False),
+            legacy_split=getattr(args, "legacy_split", False),
+            display_split=effective_display_split,
+            display_max_cjk=getattr(args, "display_max_cjk", None),
+            verbose=verbose,
+            quiet=quiet,
+            config=getattr(args, "config", None),
             api_key=getattr(args, "api_key", None),
             api_base=getattr(args, "api_base", None),
             model=getattr(args, "model", None),
             translator=getattr(args, "translator", None),
             target_language=getattr(args, "target_language", None),
             reflect=getattr(args, "reflect", False),
-            max_cjk=None, max_english=None,
+            glossary=getattr(args, "glossary", None),
+            metadata_file=resolved_metadata_file or None,
+            context_file=getattr(args, "context_file", None),
+            no_auto_glossary=getattr(args, "no_auto_glossary", False),
+            chapter_minutes=getattr(args, "chapter_minutes", None),
+            no_echo_anchoring=getattr(args, "no_echo_anchoring", False),
+            no_targeted_repair=getattr(args, "no_targeted_repair", False),
+            max_repair_ratio=getattr(args, "max_repair_ratio", None),
+            max_cjk=None,
+            max_english=None,
             prompt=getattr(args, "prompt", None),
             prompt_file=getattr(args, "prompt_file", None),
             thread_num=getattr(args, "thread_num", None),
@@ -120,7 +208,7 @@ def run(args: Namespace, config: dict) -> int:
             layout=getattr(args, "layout", None),
         )
         from videocaptioner.cli.commands.subtitle import run as subtitle_run
-        ret = subtitle_run(sub_args, config)
+        ret = subtitle_run(sub_args, sub_config)
         if ret != 0:
             return ret
         subtitle_path = processed_path
@@ -135,7 +223,9 @@ def run(args: Namespace, config: dict) -> int:
             output.info(f"Step {current_step}/{total_steps}: Dubbing...")
 
         is_audio = path.suffix.lstrip(".").lower() in audio_extensions
-        if not no_translate:
+        if Path(subtitle_path).suffix.lower() == ".json":
+            text_track = "target" if not no_translate else "original"
+        elif not no_translate:
             layout_for_dub = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
             text_track = "second" if layout_for_dub == "source-above" else "first"
         else:
@@ -191,6 +281,21 @@ def run(args: Namespace, config: dict) -> int:
         if ret != 0:
             return ret
         dubbed_video_path = dub_video_path
+        # Sync subtitle timestamps to actual dubbed speech schedule for downstream video synthesis
+        dub_report_path = Path(dub_audio_path).with_suffix(".dubbing.json")
+        synced_srt_path = out_dir / f"{path.stem}_dub_synced.srt"
+        if dub_report_path.exists():
+            subtitle_path = _sync_subtitle_to_dubbing_plan(
+                subtitle_path, dub_report_path, synced_srt_path, config, args
+            )
+        if not no_synthesize and Path(subtitle_path).suffix.lower() == ".json":
+            direct_srt = Path(dub_audio_path).with_suffix(".srt")
+            if direct_srt.exists():
+                subtitle_path = str(direct_srt)
+            else:
+                subtitle_path = _export_json_subtitle_for_synthesize(
+                    subtitle_path, synced_srt_path, config, args
+                )
         current_step += 1
 
     # Step 4: Synthesize
@@ -221,6 +326,20 @@ def run(args: Namespace, config: dict) -> int:
     return EXIT.SUCCESS
 
 
+def _resolve_explicit_subtitle_output(out_arg: str | None) -> Path | None:
+    """Return explicit file path when -o targets a subtitle file rather than a directory."""
+    if not out_arg:
+        return None
+    if out_arg.endswith(("/", "\\")):
+        return None
+    out_path = Path(out_arg)
+    if out_path.is_dir():
+        return None
+    if out_path.suffix:
+        return out_path
+    return None
+
+
 def _resolve_final_output_path(
     output_arg: str | None,
     out_dir: Path,
@@ -239,3 +358,76 @@ def _resolve_final_output_path(
     if do_dub:
         return str(out_dir / f"{input_path.stem}_dubbed_captioned{suffix}")
     return str(out_dir / f"{input_path.stem}_captioned{suffix}")
+
+
+def _export_json_subtitle_for_synthesize(
+    subtitle_path: str,
+    srt_out_path: Path,
+    config: dict,
+    args: Namespace,
+) -> str:
+    """Convert an intermediate JSON subtitle to visual SRT for video synthesis."""
+    from videocaptioner.cli.validators import resolve_layout
+    from videocaptioner.core.asr.asr_data import ASRData
+    from videocaptioner.core.entities import SubtitleLayoutEnum
+
+    asr_data = ASRData.from_subtitle_file(subtitle_path)
+    asr_data.remove_punctuation()
+    has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+    layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
+    layout = resolve_layout(layout_str) if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+    asr_data.save(str(srt_out_path), layout=layout)
+    return str(srt_out_path)
+
+
+def _sync_subtitle_to_dubbing_plan(
+    subtitle_path: str,
+    dub_report_path: Path,
+    synced_out_path: Path,
+    config: dict,
+    args: Namespace,
+) -> str:
+    """Update subtitle timestamps to match actual dubbed speech placement."""
+    import json
+
+    from videocaptioner.cli.validators import resolve_layout
+    from videocaptioner.core.asr.asr_data import ASRData
+    from videocaptioner.core.entities import SubtitleLayoutEnum
+
+    try:
+        report = json.loads(dub_report_path.read_text(encoding="utf-8"))
+        rep_segs = report.get("segments", [])
+        if not rep_segs:
+            return subtitle_path
+
+        direct_srt = dub_report_path.with_suffix("").with_suffix(".srt")
+        asr_data = ASRData.from_subtitle_file(subtitle_path)
+        is_json_sub = Path(subtitle_path).suffix.lower() == ".json"
+        layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
+        has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+        is_monolingual_output = (not has_second) or (is_json_sub and layout_str == "target-only")
+        # Prefer DubbingPipeline's post-WordBoundary display-split SRT for monolingual subtitles
+        if is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
+            return str(direct_srt)
+
+        if len(asr_data.segments) == len(rep_segs):
+            for seg, rep in zip(asr_data.segments, rep_segs):
+                s_ms = int(rep.get("dubbed_start_ms", seg.start_time))
+                e_ms = int(rep.get("dubbed_end_ms", seg.end_time))
+                if e_ms > s_ms:
+                    seg.start_time = s_ms
+                    seg.end_time = e_ms
+            if is_json_sub:
+                asr_data.remove_punctuation()
+                layout = resolve_layout(layout_str) if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+            else:
+                # ASRData.from_srt already stored line 1 in seg.text and line 2 in seg.translated_text
+                layout = SubtitleLayoutEnum.ORIGINAL_ON_TOP if has_second else SubtitleLayoutEnum.ONLY_ORIGINAL
+            asr_data.save(str(synced_out_path), layout=layout)
+            return str(synced_out_path)
+
+        if direct_srt.exists():
+            return str(direct_srt)
+    except Exception:
+        pass
+    return subtitle_path

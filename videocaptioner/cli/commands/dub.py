@@ -112,6 +112,10 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
             profile.voice = normalize_dubbing_voice(provider, resolved["model"], profile.voice)
     fit_mode, max_speed = _resolve_timing(config)
     mix_original_audio, original_audio_volume = _resolve_audio_mix(config)
+    configured_speed = float(get(config, "dubbing.speed", 1.0))
+    preset_name = get(config, "dubbing.preset", "")
+    if preset_name and abs(configured_speed - 1.0) < 1e-6:
+        configured_speed = get_dubbing_preset(preset_name).default_speed
     return DubbingConfig(
         provider=provider,
         api_key=get(config, "dubbing.api_key", ""),
@@ -120,7 +124,7 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         voice=resolved["voice"],
         response_format=get(config, "dubbing.response_format", "mp3"),
         sample_rate=int(get(config, "dubbing.sample_rate", 32000)),
-        speed=float(get(config, "dubbing.speed", 1.0)),
+        speed=configured_speed,
         gain=float(get(config, "dubbing.gain", 0)),
         use_cache=bool(get(config, "dubbing.use_cache", True)),
         tts_workers=int(get(config, "dubbing.tts_workers", 5)),
@@ -137,6 +141,10 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         original_audio_volume=original_audio_volume,
         dubbed_audio_volume=float(get(config, "dubbing.dubbed_audio_volume", 1.0)),
         speaker_profiles=speaker_profiles,
+        display_max_cjk=int(get(config, "dubbing.display_max_cjk", 24)),
+        max_early_borrow_ms=int(get(config, "dubbing.max_early_borrow_ms", 450)),
+        max_lookahead_push_ms=int(get(config, "dubbing.max_lookahead_push_ms", 650)),
+        native_rate_resynthesis=bool(get(config, "dubbing.native_rate_resynthesis", True)),
     )
 
 
@@ -187,14 +195,12 @@ def _resolve_provider(value: str) -> DubbingProvider:
 def _resolve_timing(config: dict) -> tuple[FitMode, float]:
     timing = get(config, "dubbing.timing", "balanced")
     explicit_fit = get(config, "dubbing.fit_mode", None)
-    explicit_max_speed = float(get(config, "dubbing.max_speed", 2.0))
+    explicit_max_speed = float(get(config, "dubbing.max_speed", 1.40))
     if timing == "none":
         return "none", explicit_max_speed
     fit_mode: FitMode = "tempo" if explicit_fit not in {"tempo", "none"} else explicit_fit
     if timing == "natural":
         return fit_mode, min(explicit_max_speed, 1.25)
-    if timing == "strict":
-        return fit_mode, max(explicit_max_speed, 2.0)
     return fit_mode, explicit_max_speed
 
 

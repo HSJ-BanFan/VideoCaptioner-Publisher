@@ -4,7 +4,28 @@ import pytest
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli.commands.process import _resolve_final_output_path
-from videocaptioner.cli.main import main
+from videocaptioner.cli.main import _build_cli_overrides, build_parser, main
+
+
+@pytest.mark.parametrize("command", ["subtitle", "process"])
+def test_pacing_switch_is_hidden_and_overrides_config(command, capsys):
+    parser = build_parser()
+    args = parser.parse_args([command, "input.srt", "--no-pacing-hint"])
+    assert _build_cli_overrides(args)["translate"]["pacing_hint"] is False
+    assert "pacing_hint" not in _build_cli_overrides(parser.parse_args([command, "input.srt"])).get("translate", {})
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, "--help"])
+    assert "--no-pacing-hint" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["dub", "process"])
+def test_native_rate_switch_is_hidden_and_overrides_config(command, capsys):
+    parser = build_parser()
+    args = parser.parse_args([command, "input.srt", "--no-native-rate"])
+    assert _build_cli_overrides(args)["dubbing"]["native_rate_resynthesis"] is False
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, "--help"])
+    assert "--no-native-rate" not in capsys.readouterr().out
 
 
 class TestMainParser:
@@ -105,6 +126,86 @@ class TestSubtitleParser:
             main(["subtitle", "test.srt", "--format", "vtt"])
         assert exc.value.code == 2
 
+    def test_subtitle_help_v13_public_and_hidden_flags(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            main(["subtitle", "--help"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        for flag in ("--optimize", "--glossary", "--metadata-file", "--context-file", "--no-auto-glossary", "--display-split"):
+            assert flag in out
+        for hidden in (
+            "--sentence-first",
+            "--legacy-split",
+            "--chapter-minutes",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "--display-max-cjk",
+        ):
+            assert hidden not in out
+
+    def test_subtitle_v13_cli_overrides(self):
+        parser = build_parser()
+        args = parser.parse_args([
+            "subtitle",
+            "input.srt",
+            "--optimize",
+            "--glossary",
+            "terms.csv",
+            "--metadata-file",
+            "video.info.json",
+            "--context-file",
+            "video.context.json",
+            "--no-auto-glossary",
+            "--display-split",
+            "--legacy-split",
+            "--chapter-minutes",
+            "20",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "0.08",
+            "--display-max-cjk",
+            "15",
+        ])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["optimize"] is True
+        assert overrides["subtitle"]["sentence_first"] is False
+        assert overrides["subtitle"]["display_split"] is True
+        assert overrides["subtitle"]["display_max_cjk"] == 15
+        assert overrides["dubbing"]["display_max_cjk"] == 15
+        assert overrides["translate"]["glossary_file"] == "terms.csv"
+        assert overrides["translate"]["metadata_file"] == "video.info.json"
+        assert overrides["translate"]["context_file"] == "video.context.json"
+        assert overrides["translate"]["auto_glossary"] is False
+        assert overrides["translate"]["chapter_minutes"] == 20
+        assert overrides["translate"]["echo_anchoring"] is False
+        assert overrides["translate"]["targeted_repair"] is False
+        assert overrides["translate"]["max_repair_ratio"] == pytest.approx(0.08)
+
+    def test_subtitle_no_optimize_overrides_optimize(self):
+        parser = build_parser()
+        args = parser.parse_args(["subtitle", "input.srt", "--optimize", "--no-optimize"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["optimize"] is False
+
+    def test_subtitle_display_max_cjk_zero_override(self):
+        parser = build_parser()
+        args = parser.parse_args(["subtitle", "input.srt", "--display-max-cjk", "0"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["display_max_cjk"] == 0
+        assert overrides["dubbing"]["display_max_cjk"] == 0
+
+    def test_subtitle_sentence_first_opt_in_and_legacy_override(self):
+        parser = build_parser()
+        args = parser.parse_args(["subtitle", "input.srt", "--sentence-first"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["sentence_first"] is True
+
+        args_both = parser.parse_args(["subtitle", "input.srt", "--sentence-first", "--legacy-split"])
+        overrides_both = _build_cli_overrides(args_both)
+        assert overrides_both["subtitle"]["sentence_first"] is False
+
 
 class TestSynthesizeParser:
     def test_missing_subtitle_flag(self):
@@ -171,6 +272,63 @@ class TestProcessParser:
         assert "--audio-mode" in out
         assert "--style-prompt" not in out
         assert "--tts-api-base" not in out
+        for flag in ("--optimize", "--glossary", "--metadata-file", "--context-file", "--no-auto-glossary", "--display-split"):
+            assert flag in out
+        for hidden in (
+            "--sentence-first",
+            "--legacy-split",
+            "--chapter-minutes",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "--display-max-cjk",
+        ):
+            assert hidden not in out
+
+    def test_process_v13_cli_overrides(self):
+        parser = build_parser()
+        args = parser.parse_args([
+            "process",
+            "video.mp4",
+            "--optimize",
+            "--glossary",
+            "g.toml",
+            "--metadata-file",
+            "v.info.json",
+            "--context-file",
+            "v.context.json",
+            "--no-auto-glossary",
+            "--display-split",
+            "--legacy-split",
+            "--chapter-minutes",
+            "10",
+            "--no-echo-anchoring",
+            "--no-targeted-repair",
+            "--max-repair-ratio",
+            "0.03",
+            "--display-max-cjk",
+            "18",
+        ])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["optimize"] is True
+        assert overrides["subtitle"]["sentence_first"] is False
+        assert overrides["subtitle"]["display_split"] is True
+        assert overrides["subtitle"]["display_max_cjk"] == 18
+        assert overrides["dubbing"]["display_max_cjk"] == 18
+        assert overrides["translate"]["glossary_file"] == "g.toml"
+        assert overrides["translate"]["metadata_file"] == "v.info.json"
+        assert overrides["translate"]["context_file"] == "v.context.json"
+        assert overrides["translate"]["auto_glossary"] is False
+        assert overrides["translate"]["chapter_minutes"] == 10
+        assert overrides["translate"]["echo_anchoring"] is False
+        assert overrides["translate"]["targeted_repair"] is False
+        assert overrides["translate"]["max_repair_ratio"] == pytest.approx(0.03)
+
+    def test_process_sentence_first_opt_in_override(self):
+        parser = build_parser()
+        args = parser.parse_args(["process", "video.mp4", "--sentence-first"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["subtitle"]["sentence_first"] is True
 
 
 class TestDubParser:
@@ -193,6 +351,14 @@ class TestDubParser:
         assert "--style-prompt" not in out
         assert "--tts-model" not in out
         assert "--dub-preset" not in out
+        assert "--display-max-cjk" not in out
+
+    def test_dub_parses_hidden_display_max_cjk(self):
+        parser = build_parser()
+        args = parser.parse_args(["dub", "sub.srt", "--display-max-cjk", "15"])
+        overrides = _build_cli_overrides(args)
+        assert overrides["dubbing"]["display_max_cjk"] == 15
+        assert overrides["subtitle"]["display_max_cjk"] == 15
 
     def test_gemini_clone_fails_before_synthesis(self, tmp_path):
         srt = tmp_path / "test.srt"
