@@ -62,6 +62,12 @@ ENV_MAP: Dict[str, str] = {
     "VIDEOCAPTIONER_TTS_MAX_SPEED": "dubbing.max_speed",
     "VIDEOCAPTIONER_TTS_REWRITE_TOO_LONG": "dubbing.rewrite_too_long",
     "VIDEOCAPTIONER_TTS_MIX_ORIGINAL_AUDIO": "dubbing.mix_original_audio",
+    "VIDEOCAPTIONER_BILI_COOKIE_FILE": "publish.bilibili.cookie_file",
+    "VIDEOCAPTIONER_BILIUP_BIN": "publish.bilibili.executable",
+    "VIDEOCAPTIONER_BILI_PROXY": "publish.bilibili.proxy",
+    "VIDEOCAPTIONER_BILI_TID": "publish.bilibili.default_tid",
+    "VIDEOCAPTIONER_BILI_LINE": "publish.bilibili.line",
+    "VIDEOCAPTIONER_BILI_LIMIT": "publish.bilibili.limit",
 }
 
 DEFAULTS: Dict[str, Any] = {
@@ -158,6 +164,16 @@ DEFAULTS: Dict[str, Any] = {
         "original_audio_volume": 0.25,
         "dubbed_audio_volume": 1.0,
         "display_max_cjk": 24,
+    },
+    "publish": {
+        "bilibili": {
+            "cookie_file": "",
+            "executable": "biliup",
+            "proxy": "",
+            "default_tid": 171,
+            "line": "",
+            "limit": 3,
+        },
     },
     "output": {
         "format": "srt",
@@ -364,6 +380,31 @@ def _toml_value(value: Any) -> str:
     return f'"{value!s}"'
 
 
+def _redact_url_userinfo(value: str, *, key: str = "") -> str:
+    """Mask embedded URL userinfo (user:pass@host) for display without mutating config."""
+    if "@" not in value:
+        return value
+    if "://" in value:
+        from urllib.parse import urlsplit, urlunsplit
+
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            parts = None
+        if parts is not None and parts.scheme and parts.netloc and "@" in parts.netloc:
+            _, hostport = parts.netloc.rsplit("@", 1)
+            return urlunsplit((parts.scheme, f"[REDACTED]@{hostport}", parts.path, parts.query, parts.fragment))
+        scheme, rest = value.split("://", 1)
+        authority, sep, suffix = rest.partition("/")
+        if "@" in authority:
+            _, hostport = authority.rsplit("@", 1)
+            return f"{scheme}://[REDACTED]@{hostport}{sep}{suffix}"
+    if "proxy" in key.lower():
+        _, hostport = value.rsplit("@", 1)
+        return f"[REDACTED]@{hostport}"
+    return value
+
+
 def format_config(config: dict, indent: int = 0) -> str:
     """Format config dict for display."""
     lines = []
@@ -372,10 +413,15 @@ def format_config(config: dict, indent: int = 0) -> str:
         if isinstance(value, dict):
             lines.append(f"{prefix}{key}:")
             lines.append(format_config(value, indent + 1))
-        elif isinstance(value, str) and ("key" in key or "token" in key) and value:
-            # Mask sensitive values
-            masked = f"{value[:4]}...{value[-4:]}" if len(value) > 8 else "****"
+        elif isinstance(value, str) and any(k in key for k in ("key", "token", "cookie")) and value:
+            # Mask sensitive values (and external cookie paths)
+            if "cookie" in key:
+                masked = "[REDACTED]"
+            else:
+                masked = f"{value[:4]}...{value[-4:]}" if len(value) > 8 else "****"
             lines.append(f"{prefix}{key} = {masked}")
+        elif isinstance(value, str) and value:
+            lines.append(f"{prefix}{key} = {_redact_url_userinfo(value, key=key)}")
         else:
             lines.append(f"{prefix}{key} = {value}")
     return "\n".join(lines)

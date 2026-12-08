@@ -11,6 +11,7 @@ Commands:
     synthesize   Burn subtitles into video
     process      Full pipeline (transcribe → optimize → translate → synthesize)
     download     Download online video (YouTube, Bilibili, etc.)
+    publish      Prepare, validate, upload, and reconcile Bilibili releases
     config       Manage configuration
 """
 
@@ -559,6 +560,105 @@ def _build_doctor_parser(subparsers) -> None:
     p.set_defaults(func=_run_doctor)
 
 
+def _build_publish_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "publish",
+        help="Prepare, validate, upload, and reconcile Bilibili releases",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "CLI-only, agent-first Bilibili publishing workflow.\n\n"
+            "All publish subcommands emit machine-readable JSON on stdout and diagnostics on stderr.\n"
+            "Uploads default to dry-run; pass --exec for a private upload (is_only_self=1) and\n"
+            "separately pass --confirm-public for public visibility (is_only_self=0)."
+        ),
+    )
+    pub_sub = p.add_subparsers(dest="publish_action", metavar="action")
+
+    init_p = pub_sub.add_parser(
+        "init",
+        help="Create an editable publish_plan.json from a finished video",
+        description="Scaffold publish_plan.json directly from a local video file and optional metadata JSON.",
+    )
+    init_p.add_argument("video", help="Finished local video file (.mp4, .mkv, .flv, .mov, .webm)")
+    _add_common_options(init_p)
+    init_p.add_argument("-o", "--output", metavar="DIR", help="Release workspace directory")
+    init_p.add_argument("--plan", metavar="FILE", help="Explicit output path for publish_plan.json")
+    init_p.add_argument("--metadata-file", metavar="FILE", help="Optional metadata JSON (e.g. yt-dlp .info.json)")
+    init_p.add_argument("--cover", metavar="FILE", help="Optional local cover image (.jpg, .png, .webp)")
+    init_p.add_argument("--title", metavar="TEXT", help="Override release title (max 80 chars)")
+    init_p.add_argument("--desc", metavar="TEXT", help="Override release description (max 2000 chars)")
+    init_p.add_argument("--source", metavar="URL", help="Source URL for reprints (copyright=2)")
+    init_p.add_argument("--copyright", type=int, choices=[1, 2], help="1=original, 2=reprint")
+    init_p.add_argument("--tid", type=int, metavar="ID", help="Bilibili partition tid (default: 171)")
+    init_p.add_argument("--tags", metavar="CSV", help="Comma-separated tags (1-10 tags)")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing publish_plan.json")
+    init_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
+
+    val_p = pub_sub.add_parser(
+        "validate",
+        help="Validate publish_plan.json and local media offline",
+        description="Run deterministic offline checks on publish_plan.json, media assets, and receipt state.",
+    )
+    val_p.add_argument("target", help="Path to publish_plan.json or release workspace directory")
+    _add_common_options(val_p)
+    val_p.add_argument("--allowed-tids", metavar="CSV", help="Optional comma-separated allowlist of permitted tid values")
+    val_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
+
+    up_p = pub_sub.add_parser(
+        "upload",
+        help="Dry-run or execute a gated Bilibili upload via biliup-cli",
+        description=(
+            "Validate and dry-run a Bilibili upload by default. Pass --exec to perform a live private upload "
+            "(is_only_self=1), and separately pass --confirm-public for public visibility (is_only_self=0)."
+        ),
+    )
+    up_p.add_argument("target", help="Path to publish_plan.json or release workspace directory")
+    _add_common_options(up_p)
+    up_p.add_argument("--cookie-file", metavar="FILE", help="External biliup cookie JSON file (never read or printed)")
+    up_p.add_argument("--exec", action="store_true", help="Authorize executing the remote biliup upload")
+    up_p.add_argument("--confirm-public", action="store_true", help="Authorize public visibility (is_only_self=0)")
+    up_p.add_argument(
+        "--allow-retry",
+        action="store_true",
+        help="Explicitly authorize retrying after an uncertain receipt (only after confirming in Creator Center)",
+    )
+    up_p.add_argument("--line", metavar="LINE", help="Optional biliup upload line")
+    up_p.add_argument("--limit", type=int, metavar="N", help="Optional biliup upload concurrency limit")
+    up_p.add_argument("--proxy", metavar="URL", help="Optional proxy URL passed to biliup")
+    up_p.add_argument("--biliup-bin", metavar="PATH", help="Path to biliup executable (default: biliup)")
+    up_p.add_argument("--allowed-tids", metavar="CSV", help="Optional comma-separated allowlist of permitted tid values")
+    up_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
+
+    rec_p = pub_sub.add_parser(
+        "reconcile",
+        help="Reconcile an uncertain upload receipt against Bilibili remote readback",
+        description="Query biliup list/show using the original attempt metadata recorded in publish_receipt.json.",
+    )
+    rec_p.add_argument("target", help="Path to publish_plan.json or release workspace directory")
+    _add_common_options(rec_p)
+    rec_p.add_argument("--cookie-file", metavar="FILE", help="External biliup cookie JSON file")
+    rec_p.add_argument("--dry-run", action="store_true", help="Show the reconciliation query without calling biliup")
+    rec_p.add_argument(
+        "--force-account",
+        action="store_true",
+        help="Allow reconciling when the cookie file path differs from the original attempt reference",
+    )
+    rec_p.add_argument("--proxy", metavar="URL", help="Optional proxy URL passed to biliup")
+    rec_p.add_argument("--biliup-bin", metavar="PATH", help="Path to biliup executable (default: biliup)")
+    rec_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
+
+    st_p = pub_sub.add_parser(
+        "status",
+        help="Inspect local publish plan and receipt state offline",
+        description="Show plan digest, video SHA-256, and receipt status without network or credential access.",
+    )
+    st_p.add_argument("target", help="Path to publish_plan.json or release workspace directory")
+    _add_common_options(st_p)
+    st_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
+
+    p.set_defaults(func=_run_publish)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="videocaptioner",
@@ -577,6 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_synthesize_parser(subparsers)
     _build_process_parser(subparsers)
     _build_download_parser(subparsers)
+    _build_publish_parser(subparsers)
     _build_config_parser(subparsers)
     _build_doctor_parser(subparsers)
     _build_style_parser(subparsers)
@@ -723,6 +824,14 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     elif audio_mode == "duck":
         _set("dubbing.mix_original_audio", True)
 
+    # Publish (Bilibili)
+    _set("publish.bilibili.cookie_file", getattr(args, "cookie_file", None))
+    _set("publish.bilibili.executable", getattr(args, "biliup_bin", None))
+    _set("publish.bilibili.line", getattr(args, "line", None))
+    _set("publish.bilibili.limit", getattr(args, "limit", None))
+    if getattr(args, "command", None) == "publish":
+        _set("publish.bilibili.proxy", getattr(args, "proxy", None))
+
     # Output
     _set("output.format", getattr(args, "format", None))
 
@@ -804,6 +913,12 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 def _run_style(args: argparse.Namespace) -> int:
     from videocaptioner.cli.commands.style_cmd import run
+    config = _load_config(args)
+    return run(args, config)
+
+
+def _run_publish(args: argparse.Namespace) -> int:
+    from videocaptioner.cli.commands.publish import run
     config = _load_config(args)
     return run(args, config)
 

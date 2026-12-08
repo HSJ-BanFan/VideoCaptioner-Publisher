@@ -33,11 +33,11 @@ jobs:
       - name: Lint
         run: uv run ruff check videocaptioner/
 
-      - name: Type check CLI
-        run: uv run pyright videocaptioner/cli/
+      - name: Type check CLI and publish
+        run: uv run pyright videocaptioner/cli/ videocaptioner/core/publish/
 
       - name: Unit tests
-        run: uv run pytest tests/test_cli tests/test_dubbing -q
+        run: uv run pytest tests/test_cli tests/test_dubbing tests/test_publish -q
 
       - name: Build package
         run: uv build

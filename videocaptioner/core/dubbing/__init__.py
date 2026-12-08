@@ -1,6 +1,8 @@
 """Subtitle dubbing pipeline."""
 
-from typing import TYPE_CHECKING
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from .models import DubbingConfig, DubbingResult, DubbingSegment, SpeakerProfile
 from .presets import available_dubbing_presets, get_dubbing_preset
@@ -19,9 +21,10 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     # Parser imports presets/models without loading speech engines or GUI dependencies.
     if name == "DubbingPipeline":
         from .pipeline import DubbingPipeline
+
         return DubbingPipeline
-    raise AttributeError(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
