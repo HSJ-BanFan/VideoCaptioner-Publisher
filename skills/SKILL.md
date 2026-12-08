@@ -1,6 +1,6 @@
 ---
 name: videocaptioner
-description: Process video subtitles and clips — download videos, transcribe speech, optimize/translate subtitles, extract semantic highlights, export video clips, and burn styled subtitles into video. Use when you need subtitles, transcription, translation, subtitle styling, online video download, or YouTube-clipper-style short video extraction.
+description: Process video subtitles, dubbing, clips, and Bilibili uploads — download videos, transcribe speech, optimize/translate subtitles, dub audio, extract semantic highlights, export video clips, burn styled subtitles into video, and prepare/validate/upload/reconcile Bilibili releases via CLI. Use when you need subtitles, transcription, translation, dubbing, subtitle styling, online video download, YouTube-clipper-style extraction, or agent-safe Bilibili publishing.
 allowed-tools:
   - Bash(videocaptioner *)
   - Bash(ffprobe *)
@@ -487,16 +487,52 @@ python3 skills/scripts/extract_subtitle_clip.py video_bilingual_master.srt 00:05
 videocaptioner synthesize clips/topic/clip.mp4 -s clips/topic/bilingual.srt --subtitle-mode hard --quality high -o clips/topic/subtitled.mp4
 ```
 
+### 13. Publish a finished video to Bilibili (CLI-only, agent-safe)
+
+All `videocaptioner publish` subcommands emit single-object JSON on stdout and diagnostics on stderr.
+
+```bash
+# 1. Scaffold an editable publish_plan.json from a finished video (offline)
+videocaptioner publish init dubbed_preview.mp4 -o ./release --metadata-file source.info.json --cover cover.jpg
+
+# 2. Edit ./release/publish_plan.json (title, desc, tags, tid, source, copyright), then validate offline
+videocaptioner publish validate ./release
+
+# 3. Preview the exact upload command (dry-run by default; never reads cookies or calls biliup)
+videocaptioner publish upload ./release
+
+# 4. Execute a private upload (is_only_self=1) ONLY after explicit user authorization
+videocaptioner publish upload ./release --cookie-file /path/to/cookies.json --exec
+
+# 5. Public visibility (is_only_self=0) requires separate explicit user authorization
+videocaptioner publish upload ./release --cookie-file /path/to/cookies.json --exec --confirm-public
+
+# 6. If an upload times out or returns status="uncertain", reconcile remotely BEFORE any retry
+videocaptioner publish reconcile ./release --cookie-file /path/to/cookies.json
+
+# 7. Inspect local workspace & receipt state offline at any time
+videocaptioner publish status ./release
+```
+
+Agent safety rules for `publish`:
+- Never open, print, or paste Bilibili cookie file contents into prompts, logs, or `publish_plan.json`.
+- Never pass `--exec` without explicit user authorization, and never pass `--confirm-public` without separate explicit user authorization for public visibility.
+- If `publish upload --exec` ends in `uncertain` or `awaiting_human`, run `publish reconcile` first. Even if remote readback reports `not_found`, the upload stays fenced because Bilibili listings can lag — only pass `--allow-retry` after the user confirms in Bilibili Creator Center that no upload landed.
+- Never attempt to bypass captcha, login refresh, or risk-control challenges (`status="awaiting_human"`).
+
 ## Command reference
 
 | Command | Purpose |
 |---------|---------|
 | `transcribe` | Speech → subtitles. Engines: `bijian`(free) `jianying`(free) `whisper-api` `whisper-cpp` |
 | `subtitle` | Optimize (LLM) and/or translate (LLM/Bing/Google) subtitle files |
+| `dub` | Generate timed dubbed audio/video from subtitles |
 | `synthesize` | Burn subtitles into video with customizable styles |
 | `process` | Full pipeline: transcribe → optimize → translate → synthesize |
 | `download` | Download video from YouTube, Bilibili, etc. |
+| `publish` | Agent-first Bilibili release workflow (`init` `validate` `upload` `reconcile` `status`) |
 | `config` | Manage settings (`show` `set` `get` `path` `init`) |
+| `doctor` | Diagnose local dependencies, tools, and config |
 | `style` | List all subtitle style presets with parameters |
 
 Run `videocaptioner <command> --help` for full options.
@@ -525,6 +561,9 @@ BCP 47 codes: `zh-Hans` `zh-Hant` `en` `ja` `ko` `fr` `de` `es` `ru` `pt` `it` `
 |----------|---------|
 | `OPENAI_API_KEY` | LLM API key |
 | `OPENAI_BASE_URL` | LLM API base URL |
+| `VIDEOCAPTIONER_BILI_COOKIE_FILE` | External `biliup` cookie JSON file reference for `publish` |
+| `VIDEOCAPTIONER_BILIUP_BIN` | Override `biliup` executable path |
+| `VIDEOCAPTIONER_BILI_PROXY` | Optional proxy URL for `biliup` |
 
 ## Exit codes
 

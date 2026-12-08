@@ -1,0 +1,185 @@
+"""CLI tests for 'videocaptioner publish' subcommands, config masking, and doctor checks."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from videocaptioner.cli import exit_codes as EXIT
+from videocaptioner.cli.config import DEFAULTS, build_config, format_config
+from videocaptioner.cli.main import build_parser, main
+
+
+def test_publish_help_and_parser_surface(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    assert "publish" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc:
+        main(["publish", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    for action in ("init", "validate", "upload", "reconcile", "status"):
+        assert action in out
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "publish",
+            "upload",
+            "release/publish_plan.json",
+            "--cookie-file",
+            "cookies.json",
+            "--exec",
+            "--confirm-public",
+            "--allow-retry",
+            "--line",
+            "bda2",
+            "--limit",
+            "4",
+        ]
+    )
+    assert args.command == "publish"
+    assert args.publish_action == "upload"
+    assert args.exec is True
+    assert args.confirm_public is True
+    assert args.allow_retry is True
+    assert args.line == "bda2"
+    assert args.limit == 4
+
+
+def test_cli_init_validate_dry_run_status_end_to_end(tmp_path: Path, capsys):
+    video = tmp_path / "dubbed_sample.mp4"
+    video.write_bytes(b"synthetic-mp4-bytes")
+    ws = tmp_path / "release"
+
+    rc_init = main(
+        [
+            "publish",
+            "init",
+            str(video),
+            "-o",
+            str(ws),
+            "--title",
+            "CLI 联调测试视频",
+            "--copyright",
+            "1",
+            "--desc",
+            "离线验证成片",
+            "--tags",
+            "开源,中文配音",
+        ]
+    )
+    assert rc_init == EXIT.SUCCESS
+    init_out = json.loads(capsys.readouterr().out)
+    assert init_out["ok"] is True
+    assert init_out["written"] is True
+
+    rc_val = main(["publish", "validate", str(ws)])
+    assert rc_val == EXIT.SUCCESS
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["ok"] is True
+    assert val_out["status"] == "valid"
+
+    rc_dry = main(["publish", "upload", str(ws)])
+    assert rc_dry == EXIT.SUCCESS
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["ok"] is True
+    assert dry_out["status"] == "dry_run"
+    assert dry_out["is_only_self"] == 1
+    assert "--is-only-self" in dry_out["command_preview"]
+
+    rc_pub_dry = main(["publish", "upload", str(ws), "--confirm-public"])
+    assert rc_pub_dry == EXIT.SUCCESS
+    pub_dry_out = json.loads(capsys.readouterr().out)
+    assert pub_dry_out["ok"] is True
+    assert pub_dry_out["status"] == "dry_run"
+    assert pub_dry_out["is_only_self"] == 0
+
+    rc_status = main(["publish", "status", str(ws)])
+    assert rc_status == EXIT.SUCCESS
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["ok"] is True
+    assert status_out["status"] == "none"
+
+    # Publish CLI must stay GUI-free and ASR-free.
+    assert "PyQt5" not in sys.modules
+    assert "videocaptioner.ui.main" not in sys.modules
+
+
+def test_cli_exit_codes_for_missing_files_cookie_and_binary(tmp_path: Path, capsys):
+    # Missing plan -> FILE_NOT_FOUND
+    rc_missing = main(["publish", "validate", str(tmp_path / "missing_dir")])
+    assert rc_missing == EXIT.FILE_NOT_FOUND
+    assert json.loads(capsys.readouterr().out)["status"] == "missing_plan"
+
+    # Missing receipt on reconcile -> FILE_NOT_FOUND
+    rc_no_rec = main(["publish", "reconcile", str(tmp_path / "missing_dir"), "--dry-run"])
+    assert rc_no_rec == EXIT.FILE_NOT_FOUND
+    assert json.loads(capsys.readouterr().out)["status"] == "no_receipt"
+
+    # Missing biliup binary on --exec -> DEPENDENCY_MISSING
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    ws = tmp_path / "ws"
+    assert main(["publish", "init", str(video), "-o", str(ws), "--copyright", "1", "--title", "测试"]) == EXIT.SUCCESS
+    capsys.readouterr()
+
+    rc_nobin = main(["publish", "upload", str(ws), "--exec", "--biliup-bin", "nonexistent_biliup_binary_xyz"])
+    assert rc_nobin == EXIT.DEPENDENCY_MISSING
+    assert json.loads(capsys.readouterr().out)["status"] == "missing_binary"
+
+    # Missing cookie file when binary exists -> USAGE_ERROR
+    fake_bin = tmp_path / "fake_biliup.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    rc_nocookie = main(
+        ["publish", "upload", str(ws), "--exec", "--biliup-bin", str(fake_bin), "--cookie-file", ""]
+    )
+    assert rc_nocookie == EXIT.USAGE_ERROR
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "blocked"
+    assert any(v["code"] == "cookie_file_missing" for v in out["violations"])
+
+
+def test_config_masks_cookie_file_and_doctor_redacts_cookie_path(tmp_path: Path, capsys):
+    secret_cookie = tmp_path / "private_cookies.json"
+    secret_cookie.write_text("{}", encoding="utf-8")
+
+    assert DEFAULTS["publish"]["bilibili"]["executable"] == "biliup"
+    proxy_url = "http://proxy_user:proxy_pass@proxy.example.invalid:8080"
+    cfg = build_config(
+        cli_overrides={
+            "publish": {
+                "bilibili": {
+                    "cookie_file": str(secret_cookie),
+                    "proxy": proxy_url,
+                }
+            }
+        }
+    )
+    formatted = format_config(cfg)
+    assert "private_cookies.json" not in formatted
+    assert "cookie_file = [REDACTED]" in formatted
+    assert "proxy_user" not in formatted
+    assert "proxy_pass" not in formatted
+    assert "proxy = http://[REDACTED]@proxy.example.invalid:8080" in formatted
+    # Underlying configured proxy value must remain unaltered.
+    assert cfg["publish"]["bilibili"]["proxy"] == proxy_url
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'[publish.bilibili]\ncookie_file = "{secret_cookie.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    rc = main(["doctor", "--config", str(cfg_file), "--json"])
+    assert rc in (EXIT.SUCCESS, EXIT.DEPENDENCY_MISSING)
+    doctor_out = capsys.readouterr().out
+    assert "private_cookies.json" not in doctor_out
+    data = json.loads(doctor_out)
+    names = {c["name"]: c for c in data["checks"]}
+    assert "publish.biliup" in names
+    assert names["publish.cookie_file"]["status"] == "ok"

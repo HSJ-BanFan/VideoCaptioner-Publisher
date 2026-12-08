@@ -44,6 +44,7 @@ def _run_checks(config: dict, *, check_api: bool = False) -> list[Check]:
     checks.extend(_check_transcribe(config))
     checks.extend(_check_subtitle(config))
     checks.extend(_check_dubbing(config))
+    checks.extend(_check_publish(config))
     if check_api:
         checks.extend(_check_api(config))
     return checks
@@ -175,6 +176,42 @@ def _check_dubbing(config: dict) -> list[Check]:
         checks.append(Check("dubbing.timing", "error", f"Invalid timing: {timing}", "Use balanced, strict, natural, or none"))
     if audio_mode not in {"replace", "mix", "duck"}:
         checks.append(Check("dubbing.audio_mode", "error", f"Invalid audio mode: {audio_mode}", "Use replace, mix, or duck"))
+    return checks
+
+
+def _check_publish(config: dict) -> list[Check]:
+    from pathlib import Path
+
+    checks: list[Check] = []
+    executable = str(get(config, "publish.bilibili.executable", "biliup") or "biliup")
+    candidate = Path(executable).expanduser()
+    resolved = str(candidate) if candidate.is_file() else shutil.which(executable)
+    if resolved:
+        version = _command_version(resolved)
+        checks.append(Check("publish.biliup", "ok", f"{resolved}" + (f" ({version})" if version else "")))
+    else:
+        checks.append(
+            Check(
+                "publish.biliup",
+                "warn",
+                f"{executable} not found. Optional, required only for live 'videocaptioner publish upload --exec' and 'reconcile'.",
+                "Install biliup-cli and make sure it is on PATH, or set publish.bilibili.executable",
+            )
+        )
+    cookie_ref = str(get(config, "publish.bilibili.cookie_file", "") or "").strip()
+    if cookie_ref:
+        # Never print or read external credential file paths or contents.
+        if Path(cookie_ref).expanduser().is_file():
+            checks.append(Check("publish.cookie_file", "ok", "External cookie file reference exists (redacted)"))
+        else:
+            checks.append(
+                Check(
+                    "publish.cookie_file",
+                    "warn",
+                    "Configured external cookie file reference does not exist (redacted)",
+                    "Run 'biliup login' and update publish.bilibili.cookie_file",
+                )
+            )
     return checks
 
 
