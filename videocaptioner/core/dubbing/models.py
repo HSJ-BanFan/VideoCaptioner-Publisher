@@ -8,6 +8,43 @@ DubbingProvider = Literal["siliconflow", "gemini", "edge"]
 FitMode = Literal["none", "tempo"]
 
 
+@dataclass(frozen=True)
+class AudioMixConfig:
+    """Linear gains and full-track sidechain settings; no stem separation."""
+
+    orig_weight: float = 0.14
+    orig_vocal_cut_db: float = -5.0
+    duck_threshold: float = 0.012
+    duck_ratio: float = 12.0
+    duck_attack_ms: float = 12.0
+    duck_release_ms: float = 750.0
+    duck_knee: float = 4.0
+    dub_weight: float = 1.0
+    target_lufs: Optional[float] = -16.0
+    limiter_limit: Optional[float] = None
+
+
+AUDIO_MIX_PRESET_ALIASES = {"discovery": "wilderness", "dub-only": "clean"}
+AUDIO_MIX_PRESETS = {
+    "wilderness": AudioMixConfig(),
+    "balanced": AudioMixConfig(orig_weight=0.22, orig_vocal_cut_db=-2.5,
+                               duck_ratio=8.0, duck_release_ms=450.0),
+    "subtle": AudioMixConfig(orig_weight=0.08, orig_vocal_cut_db=-7.0,
+                             duck_ratio=14.0, duck_release_ms=900.0),
+    "clean": AudioMixConfig(orig_weight=0.0, orig_vocal_cut_db=0.0),
+    "clean-tech": AudioMixConfig(orig_weight=0.45, dub_weight=1.38, orig_vocal_cut_db=0.0,
+                                 duck_threshold=0.015, duck_ratio=8.0, duck_attack_ms=20.0,
+                                 duck_release_ms=380.0, target_lufs=None, limiter_limit=0.95),
+}
+
+
+def get_audio_mix_preset(name: str) -> AudioMixConfig:
+    try:
+        return AUDIO_MIX_PRESETS[AUDIO_MIX_PRESET_ALIASES.get(name, name)]
+    except KeyError:
+        raise ValueError(f"Unknown audio mix preset: {name}") from None
+
+
 @dataclass
 class SpeakerProfile:
     """Voice settings for one speaker."""
@@ -95,6 +132,10 @@ class DubbingConfig:
     native_rate_resynthesis: bool = True
     native_rate_min_speed: float = 1.15
     native_rate_max_speed: float = 1.40
+    audio_mode: str = "replace"
+    audio_mix_preset: Optional[str] = None
+    audio_mix_original_volume: Optional[float] = None
+    audio_mix_dubbed_volume: Optional[float] = None
 
 
 @dataclass

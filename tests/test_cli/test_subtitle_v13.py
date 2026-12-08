@@ -764,7 +764,7 @@ def test_sync_subtitle_to_dubbing_plan_handles_json_monolingual_and_bilingual(tm
     )
     assert mono_synced == str(direct_srt)
 
-    # Bilingual target-above layout writes synced visual SRT with Chinese on top & stripped trailing 。
+    # The rendering boundary retains explicit source/target identity in JSON.
     bi_out = tmp_path / "demo_dub_synced_bi.srt"
     bi_synced = process_cmd._sync_subtitle_to_dubbing_plan(
         str(sub_json),
@@ -773,11 +773,12 @@ def test_sync_subtitle_to_dubbing_plan_handles_json_monolingual_and_bilingual(tm
         build_config(),
         Namespace(layout="target-above"),
     )
-    assert bi_synced == str(bi_out)
-    lines = [line.strip() for line in bi_out.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert lines[1] == "00:00:00,100 --> 00:00:03,800"
-    assert lines[2] == "这感觉不太对"
-    assert lines[3] == "This feels wrong."
+    assert bi_synced == str(bi_out.with_suffix(".json"))
+    cue = json.loads(Path(bi_synced).read_text(encoding="utf-8"))["1"]
+    assert cue["start_time"] == 100
+    assert cue["end_time"] == 3800
+    assert cue["translated_subtitle"] == "这感觉不太对"
+    assert cue["original_subtitle"] == "This feels wrong."
 
 
 def test_process_word_timestamps_gated_on_subtitle_step(tmp_path, monkeypatch):

@@ -57,6 +57,32 @@ Clipping triggers:
 - Repo `skills/` directory is source of truth. Sync to `.claude/skills/videocaptioner/` only after implementation and tests pass so installed skill stays consistent.
 - Skill helper scripts live in `skills/scripts/` in this repository. When installed to Claude Code, copy the whole `skills/` directory so all scripts remain available.
 
+## Video production modes
+
+Use `process --mode` for an opt-in production recipe. Omitting it preserves existing defaults.
+
+| Mode | Audio | Hard subtitles |
+| --- | --- | --- |
+| `subtitle-bilingual` | Original audio, no dubbing | Chinese above English |
+| `dub-clean` | Chinese dub only | Chinese above English |
+| `dub-wilderness` (`voiceover`, `discovery`) | Chinese dub with original audio ducked | Chinese only |
+| `dub-wilderness-bilingual` (`voiceover-bilingual`) | Chinese dub with original audio ducked | Chinese above English |
+
+```bash
+videocaptioner process video.mp4 --mode subtitle-bilingual
+videocaptioner process video.mp4 --mode voiceover-bilingual --audio-mix-preset balanced
+videocaptioner process video.mp4 --mode dub-wilderness --style bilingual-bar
+videocaptioner synthesize video.mp4 -s bilingual.json --subtitle-mode hard --layout target-above --style bilingual-clean
+videocaptioner dub bilingual.json --video video.mp4 --audio-mode duck --audio-mix-preset wilderness
+videocaptioner dub bilingual.json --video video.mp4 --audio-mix-preset clean-tech
+```
+
+Configure a recipe with `production.mode` or `VIDEOCAPTIONER_PRODUCTION_MODE`. A recipe supplies defaults at its config layer; explicit values in that layer win, and higher layers override lower layers (CLI > environment > file). Selecting a new mode or audio mix preset resets inherited gain overrides; explicit gains in the same or a higher layer win. Explicit flags such as `--style`, `--layout`, `--audio-mode`, `--audio-mix-preset`, `--dub-preset`, `--no-synthesize`, and `--dub-only` take precedence.
+
+`--audio-mix-preset` on `dub` and `process` accepts `wilderness` (`discovery`), `balanced`, `subtle`, `clean` (`dub-only`), and `clean-tech`. Selecting a preset that includes original audio defaults to `duck` at that config layer; an explicit `--audio-mode replace` wins. `clean` always produces pure dub. `wilderness`, `balanced`, and `subtle` duck the full original track with an 1800 Hz vocal-presence dip and target -16 LUFS / -1.5 dBTP; this is not stem separation. `clean-tech` reproduces the approved preview's gains (original 0.45, dub 1.38) and faster sidechain envelope, skips vocal EQ and loudness normalization, and uses `alimiter=limit=0.95`. Explicit `dub --original-volume` and `--dubbed-volume` replace the preset gains; omitted gain flags preserve the preset's weights. Short dubs are padded so original ambience continues; longer dubs extend the video by holding its last frame. Missing original audio falls back to pure dub.
+
+`--style bilingual-clean` uses crisp Microsoft YaHei Chinese and Segoe UI English, with the approved outline/shadow proportions. `--style bilingual-bar` adds translucent dark bars. Use `style list` and `style show bilingual-clean` to inspect presets. Keep bilingual pipeline intermediates as structured JSON so source and target track identity survives dubbing and rendering; apply semantic layout only at export/render time. Standalone `synthesize` honors its selected layout for SRT as well as JSON. When `process` synchronizes physical bilingual SRT, its synthesis handoff uses `source-above` to preserve that file's existing line order.
+
 ---
 
 ## YouTube-clipper-style workflow

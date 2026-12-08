@@ -159,6 +159,10 @@ def _is_hwaccel_failure(error: Exception) -> bool:
 
 
 def run(args: Namespace, config: dict) -> int:
+    from videocaptioner.cli.config import _deep_merge
+    from videocaptioner.cli.main import _build_cli_overrides
+
+    config = _deep_merge(config, _build_cli_overrides(args))
     video_path = Path(args.video)
     subtitle_path = Path(args.subtitle)
 
@@ -229,16 +233,24 @@ def run(args: Namespace, config: dict) -> int:
     try:
         if soft:
             # Soft subtitle: embed as track (no style control)
+            import tempfile
+
             from videocaptioner.core.utils.video_utils import add_subtitles
-            add_subtitles(
-                input_file=str(video_path),
-                subtitle_file=str(subtitle_path),
-                output=output_path,
-                crf=crf,
-                preset=preset,
-                soft_subtitle=True,
-                progress_callback=progress_callback,
-            )
+
+            with tempfile.TemporaryDirectory() as temp_dir:
+                soft_path = subtitle_path
+                if subtitle_path.suffix.lower() == ".json":
+                    from videocaptioner.cli.validators import resolve_layout
+                    from videocaptioner.core.asr.asr_data import ASRData
+
+                    soft_path = Path(temp_dir) / "subtitle.srt"
+                    ASRData.from_subtitle_file(str(subtitle_path)).save(
+                        str(soft_path), layout=resolve_layout(get(config, "synthesize.layout", "target-above"))
+                    )
+                add_subtitles(
+                    input_file=str(video_path), subtitle_file=str(soft_path), output=output_path,
+                    crf=crf, preset=preset, soft_subtitle=True, progress_callback=progress_callback,
+                )
         else:
             # Hard subtitle: resolve style and render
             resolved = _resolve_style(config, verbose)

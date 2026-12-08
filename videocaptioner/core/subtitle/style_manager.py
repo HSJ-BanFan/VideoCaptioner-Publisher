@@ -29,6 +29,9 @@ class SecondaryStyle:
     outline_color: str = "#000000"
     outline_width: float = 2.0
     spacing: float = 0.8
+    bold: Optional[bool] = None
+    shadow: Optional[float] = None
+    margin_v: Optional[int] = None
 
 
 @dataclass
@@ -56,6 +59,12 @@ class SubtitleStyle:
     spacing: float = 3.2
     margin_bottom: int = 30
     secondary: Optional[SecondaryStyle] = None
+    shadow: float = 0.0
+    border_style: int = 1
+    back_color: str = "#000000"
+    margin_l: int = 10
+    margin_r: int = 10
+    wrap_style: int = 1
 
     # -- Rounded mode fields --
     text_color: str = "#000000"
@@ -85,7 +94,7 @@ class SubtitleStyle:
         sec_outline = _hex_to_ass(sec.outline_color)
 
         header = (
-            "[V4+ Styles]\n"
+            f"WrapStyle: {self.wrap_style}\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"
             "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
             "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
             "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
@@ -93,15 +102,18 @@ class SubtitleStyle:
         )
         default_line = (
             f"Style: Default,{self.font_name},{self.font_size},"
-            f"{primary},&H000000FF,{outline},&H00000000,"
-            f"{bold_flag},0,0,0,100,100,{self.spacing},0,1,"
-            f"{self.outline_width},0,2,10,10,{self.margin_bottom},1,\\q1"
+            f"{primary},&H000000FF,{outline},{_hex_to_ass(self.back_color)},"
+            f"{bold_flag},0,0,0,100,100,{self.spacing},0,{self.border_style},"
+            f"{self.outline_width},{self.shadow},2,{self.margin_l},{self.margin_r},{self.margin_bottom},1"
         )
+        sec_bold = self.bold if sec.bold is None else sec.bold
+        sec_shadow = self.shadow if sec.shadow is None else sec.shadow
+        sec_margin = self.margin_bottom if sec.margin_v is None else sec.margin_v
         secondary_line = (
             f"Style: Secondary,{sec.font_name},{sec.font_size},"
-            f"{sec_color},&H000000FF,{sec_outline},&H00000000,"
-            f"{bold_flag},0,0,0,100,100,{sec.spacing},0,1,"
-            f"{sec.outline_width},0,2,10,10,{self.margin_bottom},1,\\q1"
+            f"{sec_color},&H000000FF,{sec_outline},{_hex_to_ass(self.back_color)},"
+            f"{-1 if sec_bold else 0},0,0,0,100,100,{sec.spacing},0,{self.border_style},"
+            f"{sec.outline_width},{sec_shadow},2,{self.margin_l},{self.margin_r},{sec_margin},1"
         )
         return f"{header}\n{default_line}\n{secondary_line}"
 
@@ -135,6 +147,12 @@ class SubtitleStyle:
                 "bold": self.bold,
                 "spacing": self.spacing,
                 "margin_bottom": self.margin_bottom,
+                "shadow": self.shadow,
+                "border_style": self.border_style,
+                "back_color": self.back_color,
+                "margin_l": self.margin_l,
+                "margin_r": self.margin_r,
+                "wrap_style": self.wrap_style,
             })
             if self.secondary:
                 d["secondary"] = asdict(self.secondary)
@@ -184,7 +202,13 @@ class SubtitleStyle:
             outline_width=data.get("outline_width", cls.outline_width),
             bold=data.get("bold", cls.bold),
             spacing=data.get("spacing", cls.spacing),
-            margin_bottom=data.get("margin_bottom", cls.margin_bottom),
+            margin_bottom=data.get("margin_v", data.get("margin_bottom", cls.margin_bottom)),
+            shadow=data.get("shadow", cls.shadow),
+            border_style=data.get("border_style", cls.border_style),
+            back_color=data.get("back_color", cls.back_color),
+            margin_l=data.get("margin_l", cls.margin_l),
+            margin_r=data.get("margin_r", cls.margin_r),
+            wrap_style=data.get("wrap_style", data.get("WrapStyle", cls.wrap_style)),
             secondary=secondary,
         )
 
@@ -332,15 +356,17 @@ def _hex_to_ass(hex_color: str) -> str:
 
 
 def _ass_color_to_hex(ass_color: str) -> str:
-    """Convert ASS &HAABBGGRR to #RRGGBB hex."""
-    c = ass_color.strip().lstrip("&Hh")
+    """Convert ASS colors to #RRGGBB, preserving nonzero alpha as #AARRGGBB."""
+    c = ass_color.strip().lstrip("&Hh").rstrip("&")
+    alpha = ""
     if len(c) == 8:
+        alpha = c[:2] if c[:2] != "00" else ""
         b, g, r = c[2:4], c[4:6], c[6:8]
     elif len(c) == 6:
         b, g, r = c[0:2], c[2:4], c[4:6]
     else:
         return "#ffffff"
-    return f"#{r}{g}{b}"
+    return f"#{alpha}{r}{g}{b}"
 
 
 def _parse_ass_txt(content: str, stem: str = "") -> SubtitleStyle:
@@ -360,6 +386,11 @@ def _parse_ass_txt(content: str, stem: str = "") -> SubtitleStyle:
             kwargs["spacing"] = float(parts[13])
             kwargs["outline_width"] = float(parts[16])
             kwargs["margin_bottom"] = int(parts[21])
+            kwargs["shadow"] = float(parts[17])
+            kwargs["border_style"] = int(parts[15])
+            kwargs["back_color"] = _ass_color_to_hex(parts[6])
+            kwargs["margin_l"] = int(parts[19])
+            kwargs["margin_r"] = int(parts[20])
 
         elif line.startswith("Style: Secondary,"):
             parts = line.split(",")
@@ -369,6 +400,9 @@ def _parse_ass_txt(content: str, stem: str = "") -> SubtitleStyle:
             secondary_kwargs["outline_color"] = _ass_color_to_hex(parts[5])
             secondary_kwargs["spacing"] = float(parts[13])
             secondary_kwargs["outline_width"] = float(parts[16])
+            secondary_kwargs["shadow"] = float(parts[17])
+            secondary_kwargs["bold"] = parts[7].strip() == "-1"
+            secondary_kwargs["margin_v"] = int(parts[21])
 
     if secondary_kwargs:
         kwargs["secondary"] = SecondaryStyle(**secondary_kwargs)

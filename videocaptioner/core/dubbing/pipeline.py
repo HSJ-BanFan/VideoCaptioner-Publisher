@@ -295,11 +295,12 @@ class DubbingPipeline:
         )
 
         cb(88, "assembling audio")
+        production_mix = bool(video_path) and (self.config.audio_mix_preset is not None or self.config.audio_mode == "duck")
         create_timeline_audio(
             timeline_items,
             str(out_audio),
             duration_ms,
-            volume=self.config.dubbed_audio_volume,
+            volume=1.0 if production_mix else self.config.dubbed_audio_volume,
         )
 
         synced_srt_path = out_audio.with_suffix(".srt")
@@ -317,8 +318,10 @@ class DubbingPipeline:
                 str(out_audio),
                 output_video_path,
                 mix_original_audio=self.config.mix_original_audio,
-                original_audio_volume=self.config.original_audio_volume,
-                dubbed_audio_volume=1.0,
+                original_audio_volume=self.config.audio_mix_original_volume if production_mix else self.config.original_audio_volume,
+                dubbed_audio_volume=self.config.audio_mix_dubbed_volume if production_mix else 1.0,
+                audio_mode=self.config.audio_mode,
+                audio_mix_preset=self.config.audio_mix_preset,
             )
             out_video = Path(output_video_path)
 

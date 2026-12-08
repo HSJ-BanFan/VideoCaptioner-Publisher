@@ -99,6 +99,16 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     verbosity.add_argument("-q", "--quiet", action="store_true", help="Quiet mode (only output result path)")
 
 
+def _add_audio_mix_options(parser) -> None:
+    from videocaptioner.core.dubbing.models import AUDIO_MIX_PRESET_ALIASES, AUDIO_MIX_PRESETS
+    parser.add_argument(
+        "--audio-mix-preset", choices=sorted(AUDIO_MIX_PRESETS.keys() | AUDIO_MIX_PRESET_ALIASES.keys()),
+        help="Audio balance: wilderness, balanced, subtle, clean, clean-tech (approved preview). Duck compresses the full original "
+             "track; wilderness/balanced/subtle add an 1800 Hz vocal-presence dip, "
+             "clean-tech uses the approved limiter recipe; no stem separation",
+    )
+
+
 def _build_transcribe_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "transcribe",
@@ -243,7 +253,7 @@ def _build_synthesize_parser(subparsers) -> None:
     _add_common_options(p)
 
     req = p.add_argument_group("Required")
-    req.add_argument("-s", "--subtitle", required=True, metavar="FILE", help="Subtitle file path (.srt, .ass)")
+    req.add_argument("-s", "--subtitle", required=True, metavar="FILE", help="Subtitle file path (.srt, .ass, .json)")
 
     opt = p.add_argument_group("Synthesis options")
     opt.add_argument(
@@ -308,6 +318,7 @@ def _build_dub_parser(subparsers) -> None:
     tts.add_argument("--adapt-length", dest="rewrite_too_long", action="store_true", help="Shorten lines that are too long for their subtitle slot")
     p.add_argument("--rewrite-too-long", dest="rewrite_too_long", action="store_true", help=argparse.SUPPRESS)
     tts.add_argument("--audio-mode", choices=["replace", "mix", "duck"], help="How to handle original video audio")
+    _add_audio_mix_options(tts)
 
     speaker = p.add_argument_group("Speaker options")
     speaker.add_argument(
@@ -348,8 +359,10 @@ def _build_dub_parser(subparsers) -> None:
     p.add_argument("--target-padding-ms", type=int, metavar="MS", help=argparse.SUPPRESS)
     p.add_argument("--rewrite-threshold", type=float, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--mix-original-audio", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--original-audio-volume", type=float, metavar="N", help=argparse.SUPPRESS)
-    p.add_argument("--dubbed-audio-volume", type=float, metavar="N", help=argparse.SUPPRESS)
+    p.add_argument("--original-volume", "--original-audio-volume", dest="original_audio_volume", type=float,
+                   metavar="N", help="Explicit original gain; overrides the audio mix preset weight")
+    p.add_argument("--dubbed-volume", "--dubbed-audio-volume", dest="dubbed_audio_volume", type=float,
+                   metavar="N", help="Explicit dub gain; overrides the audio mix preset weight")
     p.add_argument("--display-max-cjk", type=int, metavar="N", help=argparse.SUPPRESS)
 
     _add_hidden_llm_options(p)
@@ -359,6 +372,7 @@ def _build_dub_parser(subparsers) -> None:
 
 def _build_process_parser(subparsers) -> None:
     from videocaptioner.core.dubbing.presets import available_dubbing_presets
+    from videocaptioner.core.production.modes import available_production_modes
 
     p = subparsers.add_parser(
         "process",
@@ -372,6 +386,9 @@ def _build_process_parser(subparsers) -> None:
     _add_output_options(p)
 
     pipe = p.add_argument_group("Pipeline options")
+    pipe.add_argument("--mode", choices=available_production_modes(),
+                      help="Opt-in production recipe; explicit flags override recipe defaults")
+    _add_audio_mix_options(pipe)
     pipe.add_argument("--optimize", action="store_true", help="Enable AI subtitle polish (enabled by default)")
     pipe.add_argument("--no-optimize", action="store_true", help="Skip AI subtitle polish")
     pipe.add_argument("--no-translate", action="store_true", help="Skip translation")
@@ -462,6 +479,10 @@ def _build_style_parser(subparsers) -> None:
                     "Use --style-override '{...}' to customize fields inline.",
     )
     p.set_defaults(func=_run_style, style_action="list")
+    actions = p.add_subparsers(dest="style_action")
+    actions.add_parser("list", help="List built-in styles")
+    show = actions.add_parser("show", help="Show one style as JSON")
+    show.add_argument("name", help="Style name, e.g. bilingual-clean or bilingual-bar")
 
 
 def _build_download_parser(subparsers) -> None:
@@ -665,6 +686,10 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
         _set("synthesize.no_hwaccel", True)
 
     # Dubbing
+    _set("production.mode", getattr(args, "mode", None))
+    if getattr(args, "dub", False) or getattr(args, "dub_only", False):
+        _set("production.dub", True)
+    _set("dubbing.audio_mix_preset", getattr(args, "audio_mix_preset", None))
     if getattr(args, "no_native_rate", False):
         _set("dubbing.native_rate_resynthesis", False)
     _set("dubbing.preset", getattr(args, "dub_preset", None))
@@ -695,10 +720,8 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
         _set("dubbing.mix_original_audio", False)
     elif audio_mode == "mix":
         _set("dubbing.mix_original_audio", True)
-        _set("dubbing.original_audio_volume", 0.25)
     elif audio_mode == "duck":
         _set("dubbing.mix_original_audio", True)
-        _set("dubbing.original_audio_volume", 0.12)
 
     # Output
     _set("output.format", getattr(args, "format", None))
