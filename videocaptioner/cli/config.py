@@ -42,6 +42,7 @@ ENV_MAP: Dict[str, str] = {
     "VIDEOCAPTIONER_LLM_API_KEY": "llm.api_key",
     "VIDEOCAPTIONER_LLM_API_BASE": "llm.api_base",
     "VIDEOCAPTIONER_LLM_MODEL": "llm.model",
+    "VIDEOCAPTIONER_LLM_TIMEOUT": "llm.timeout",
     "VIDEOCAPTIONER_WHISPER_API_KEY": "whisper_api.api_key",
     "VIDEOCAPTIONER_WHISPER_API_BASE": "whisper_api.api_base",
     "VIDEOCAPTIONER_DEEPLX_ENDPOINT": "translate.deeplx_endpoint",
@@ -76,6 +77,7 @@ DEFAULTS: Dict[str, Any] = {
         "api_key": "",
         "api_base": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        "timeout": 90.0,
     },
     "whisper_api": {
         "api_key": "",

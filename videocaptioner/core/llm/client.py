@@ -1,6 +1,7 @@
 """Unified LLM client for the application."""
 
 import contextvars
+import math
 import os
 import threading
 import time
@@ -32,6 +33,16 @@ logger = setup_logger("llm_client")
 
 DEFAULT_REQUEST_TIMEOUT_S = 90.0
 DEFAULT_RATE_LIMIT_ATTEMPTS = 3
+_configured_timeout_s = DEFAULT_REQUEST_TIMEOUT_S
+
+
+def configure_llm_timeout(timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> None:
+    """Set the process's request default; the existing environment override takes priority."""
+    global _configured_timeout_s
+    value = float(timeout_s)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("LLM request timeout must be positive and finite")
+    _configured_timeout_s = value
 
 
 class LLMBudgetExceededError(RuntimeError):
@@ -66,10 +77,8 @@ class LLMBudget:
                     f"LLM attempt budget exhausted ({self.attempts_used}/{self.max_attempts})"
                 )
             self.attempts_used += 1
-            base_timeout = float(
-                os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT_S))
-            )
-            return min(base_timeout, max(1.0, rem)) if rem is not None else base_timeout
+            base_timeout = _default_request_timeout()
+            return min(base_timeout, rem) if rem is not None else base_timeout
 
     def record_wait(self, requested_sleep_s: float) -> float:
         """Return bounded sleep duration within deadline, or raise if deadline passes."""
@@ -150,9 +159,10 @@ def llm_http_attempt_guard(
 
 
 def _default_request_timeout() -> float:
-    return float(
-        os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT_S))
-    )
+    value = float(os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(_configured_timeout_s)))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("LLM request timeout must be positive and finite")
+    return value
 
 
 def _acquire_http_attempt(
@@ -171,7 +181,9 @@ def _acquire_http_attempt(
             guard_timeout = guard.acquire_attempt()
             acquired.append(guard)
             if guard_timeout is not None:
-                bounded_timeout = min(bounded_timeout, max(1.0, guard_timeout))
+                if guard_timeout <= 0:
+                    raise LLMBudgetExceededError("LLM attempt guard deadline exceeded")
+                bounded_timeout = min(bounded_timeout, guard_timeout)
         if budget is not None:
             budget_timeout = budget.acquire_attempt()
             bounded_timeout = min(bounded_timeout, budget_timeout)
@@ -218,9 +230,7 @@ def get_llm_client() -> OpenAI:
 
     base_url = _current_endpoint_url()
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    timeout_s = float(
-        os.getenv("VIDEOCAPTIONER_LLM_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT_S))
-    )
+    timeout_s = _default_request_timeout()
     desired_key = (base_url, api_key, timeout_s)
 
     if _global_client is None or _global_client_key != desired_key:
@@ -284,7 +294,13 @@ def _call_llm_api(
             omit_temp = temperature is None or compat_key in _temperature_unsupported
 
         req_kwargs = dict(kwargs)
-        req_kwargs.setdefault("timeout", timeout_s)
+        explicit_timeout = req_kwargs.get("timeout")
+        if explicit_timeout is not None:
+            requested = float(explicit_timeout)
+            if not math.isfinite(requested) or requested <= 0:
+                raise ValueError("LLM request timeout must be positive and finite")
+            timeout_s = min(timeout_s, requested)
+        req_kwargs["timeout"] = timeout_s
         if not omit_temp:
             req_kwargs["temperature"] = temperature
 
@@ -308,7 +324,7 @@ def _call_llm_api(
                     # Retry once without temperature (counts against shared budget & HTTP guards)
                     retry_timeout = _acquire_http_attempt(budget, guards)
                     req_kwargs.pop("temperature", None)
-                    req_kwargs["timeout"] = retry_timeout
+                    req_kwargs["timeout"] = min(timeout_s, retry_timeout)
                     with bind_llm_call_id() as retry_call_id:
                         try:
                             response = client.chat.completions.create(

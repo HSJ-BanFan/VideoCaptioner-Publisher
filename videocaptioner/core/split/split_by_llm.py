@@ -1,5 +1,6 @@
 import difflib
 import re
+import unicodedata
 from typing import List, Tuple
 
 from ..llm import call_llm
@@ -10,6 +11,21 @@ from ..utils.text_utils import count_words, is_mainly_cjk
 logger = setup_logger("split_by_llm")
 
 MAX_STEPS = 2  # Agent loop max retry count
+
+_LEXICAL_UNIT_RE = re.compile(
+    r"https?://[^\s，。！？<>]+|[\w.+-]+@[\w.-]+"
+    r"|[+\-−]?\d+(?:[.,:]\d+)*(?:[%‰°])?"
+    r"|[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+(?:/[^\s，。！？<>]*)?"
+    r"|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
+    r"|[^\W\d_]+(?:['’\-/][^\W\d_]+)*|\w+|[=<>]",
+    re.UNICODE,
+)
+
+
+def _lexical_units(text: str) -> List[str]:
+    """Keep internal punctuation in numbers, names and technical tokens significant."""
+    text = unicodedata.normalize("NFKC", text).replace("’", "'")
+    return [m.group().rstrip(".!?,;:") for m in _LEXICAL_UNIT_RE.finditer(text)]
 
 
 def split_by_llm(
@@ -130,7 +146,7 @@ def _validate_split_result(
     similarity_ratio = matcher.ratio()
 
     # Similarity is diagnostic; permitted punctuation whitespace is already normalized.
-    if original_cleaned != merged_cleaned:
+    if original_cleaned != merged_cleaned and _lexical_units(original_text) != _lexical_units(merged):
         differences = []
         context_size = 5 if text_is_cjk else 20
 

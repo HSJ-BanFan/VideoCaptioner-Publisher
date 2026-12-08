@@ -37,7 +37,6 @@ _ABBREV_RE = re.compile(
 )
 _TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？][\"'”’）\)\]】》]*$")
 _STRONG_SINGLE_WORD_PUNCT_RE = re.compile(r"[!?！？][\"'”’）\)\]】》]*$")
-_HAS_TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？]")
 _CLAUSE_PUNCT_RE = re.compile(r"[,;，；][\"'”’）\)\]】》]*$")
 _LEADING_FILLER_RE = re.compile(
     r"^(?:so|uh|um|well|yeah|yep|okay|ok|right|now|and|but|like|actually|basically|you know)[,.\s]*$",
@@ -48,6 +47,9 @@ _VERSION_DOT_RE = re.compile(r"^v?\d+(?:\.\d+)+\.$", re.I)
 
 _CLAUSE_CONJUNCTIONS = frozenset(
     {"and", "but", "so", "because", "which", "that", "when", "if", "where"}
+)
+_HANGING_FUNCTION_WORDS = frozenset(
+    {"your", "the", "a", "an", "as", "to", "of", "with", "in", "on", "for", "from", "only"}
 )
 _ZH_CONJUNCTIONS = (
     "但是",
@@ -229,6 +231,10 @@ def _is_terminal_word(token: str, next_token: Optional[str] = None) -> bool:
     core = s.strip("\"'“”‘’()[]（）【】")
     if _ABBREV_RE.match(core):
         return False
+    if re.match(r"(?:https?://|www\.|[\w.+-]+@)", core, re.I) or re.fullmatch(
+        r"(?:[A-Za-z]\.){2,}|v?\d+(?:\.\d+)+\.?", core, re.I
+    ):
+        return False
 
     if next_token is not None:
         nxt = next_token.strip()
@@ -295,6 +301,8 @@ def _pick_rule_cut_point(
     midpoint = total / 2.0
 
     def _choose_candidate(candidates: List[int]) -> int:
+        safe = [c for c in candidates if _strip_word_alpha(words[c - 1].text) not in _HANGING_FUNCTION_WORDS]
+        candidates = safe or candidates
         if prefer_balanced:
             non_tiny = [c for c in candidates if total - c >= 2]
             pool = non_tiny if non_tiny else candidates
@@ -331,6 +339,9 @@ def _pick_rule_cut_point(
         return _choose_candidate(conj_cuts)
 
     # Priority 4: hard cut at window limit
+    for cut in range(hi, lo - 1, -1):
+        if _strip_word_alpha(words[cut - 1].text) not in _HANGING_FUNCTION_WORDS:
+            return cut
     return hi
 
 
@@ -356,6 +367,9 @@ def _rule_split_word_group(
         remaining = remaining[cut_idx:]
     if remaining:
         result.append(remaining)
+    if len(result) > 1:
+        logger.warning("Rule splitting produced %d groups covering %d words (%d-%d ms)",
+                       len(result), count_words(_join_words_text(words)), words[0].start_time, words[-1].end_time)
     return result
 
 
@@ -425,6 +439,10 @@ def _split_unpunctuated_with_llm(
                 else:
                     out_groups.append(grp)
         else:
+            logger.warning(
+                "LLM sentence split failed or could not be anchored; rule fallback covers "
+                "%d words (%d-%d ms)", count_words(sl_text), sl[0].start_time, sl[-1].end_time
+            )
             out_groups.extend(
                 _rule_split_word_group(
                     sl,
@@ -533,7 +551,6 @@ def group_words_to_sentences(
                 if (
                     llm_model
                     and chunk_wc > _UNPUNCTUATED_LLM_MIN_WORDS
-                    and not _HAS_TERMINAL_PUNCT_RE.search(chunk_text)
                 ):
                     split_groups.extend(
                         _split_unpunctuated_with_llm(

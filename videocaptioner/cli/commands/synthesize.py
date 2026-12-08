@@ -155,7 +155,9 @@ def _override_ass_font(ass_style: str, font_file: Optional[str], font_size: Opti
 def _is_hwaccel_failure(error: Exception) -> bool:
     """Check whether *error* is related to hardware-accelerated encoding."""
     text = str(error).lower()
-    return any(token in text for token in ("cuda", "hwaccel", "hardware"))
+    return bool(getattr(error, "hardware", False)) or any(
+        token in text for token in ("cuda", "hwaccel", "hardware", "nvenc")
+    )
 
 
 def run(args: Namespace, config: dict) -> int:
