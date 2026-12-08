@@ -864,4 +864,3 @@ class TestSubtitleSplitterDefaultsAndFillerPostPass:
         assert result.segments[0].start_time == words[0].start_time
         assert result.segments[1].start_time == words[5].start_time
         assert result.segments[1].end_time == words[5].end_time
-
