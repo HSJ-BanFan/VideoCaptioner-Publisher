@@ -39,7 +39,7 @@ def _arithmetic_audio(monkeypatch, groups):
 def test_bounded_early_borrow_uses_idle_time_and_preserves_gap(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1000, 1000), _pacing_group(2, 1734, 2094, 1110), _pacing_group(3, 2400, 5000, 1500)]
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert groups[1].borrowed_early_ms == 450
     assert groups[1].atempo_factor < 1.40
@@ -49,7 +49,7 @@ def test_bounded_early_borrow_uses_idle_time_and_preserves_gap(tmp_path, monkeyp
 def test_lookahead_borrows_slack_without_fast_neighbor_or_tail(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1100, 2200), _pacing_group(2, 1100, 4000, 1000)]
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert 0 < groups[0].borrowed_push_ms <= 650
     assert groups[0].atempo_factor <= 1.4
@@ -64,7 +64,7 @@ def test_native_speed_budget_prevents_stacked_atempo(tmp_path, monkeypatch):
     groups[0].initial_trimmed_duration_ms = 4648
     groups[0].native_speed_factor = 1.40
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert groups[0].atempo_factor <= 1.02
     assert groups[0].effective_speed_factor <= 1.4
@@ -78,7 +78,7 @@ def test_native_speed_budget_prevents_stacked_atempo(tmp_path, monkeypatch):
 def test_nominal_overflow_warning_uses_allowed_lookahead_push(tmp_path, monkeypatch, duration, should_warn):
     groups = [_pacing_group(1, 0, 1100, duration), _pacing_group(2, 1100, 6000, 1000)]
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     warnings = pipeline._schedule_and_fit_groups(groups, tmp_path)
     nominal_warnings = [w for w in warnings if "exceeds nominal window" in w]
     assert bool(nominal_warnings) is should_warn
@@ -92,7 +92,7 @@ def test_dense_native_groups_preserve_nonoverlap_and_final_tail(tmp_path, monkey
         grp.initial_trimmed_duration_ms = 2000
         grp.native_speed_factor = 1.4
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert all(a.actual_end_ms <= b.actual_start_ms for a, b in zip(groups, groups[1:]))
     assert groups[-1].actual_end_ms <= 12000
@@ -103,7 +103,7 @@ def test_dense_native_groups_preserve_nonoverlap_and_final_tail(tmp_path, monkey
 
 @pytest.mark.parametrize("initial,trimmed,native,expected", [(4648, 3348, 1.4, 1.008), (0, 3348, 1.4, 1.0)])
 def test_native_remaining_budget_uses_measured_shortening_with_rate_fallback(initial, trimmed, native, expected):
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     groups = [_pacing_group(1, 0, 2000, trimmed), _pacing_group(2, 2000, 6000, 1000)]
     groups[0].native_speed_factor = native
     groups[0].initial_trimmed_duration_ms = initial
@@ -114,7 +114,7 @@ def test_native_remaining_budget_uses_measured_shortening_with_rate_fallback(ini
 def test_no_slack_pressure_retains_push_reservation(tmp_path, monkeypatch):
     groups = [_pacing_group(i + 1, i * 1100, (i + 1) * 1100, 1300) for i in range(6)]
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert all(g.atempo_factor <= 1.4 for g in groups)
     assert all(g.borrowed_push_ms <= 220 for g in groups)
@@ -125,7 +125,7 @@ def test_no_slack_pressure_retains_push_reservation(tmp_path, monkeypatch):
 def test_final_group_cannot_bypass_hard_speed_limit(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1000, 1800)]
     _arithmetic_audio(monkeypatch, groups)
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     with pytest.raises(ValueError, match="hard speed limit"):
         pipeline._schedule_and_fit_groups(groups, tmp_path)
 
@@ -140,7 +140,7 @@ def test_measured_atempo_rounding_respects_speed_and_tail_limits(tmp_path, monke
 
     monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.change_tempo", fit)
     monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.get_audio_duration_ms", lambda path: durations[path])
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     pipeline._schedule_and_fit_groups(groups, tmp_path)
     assert groups[0].initial_trimmed_duration_ms / groups[0].fitted_duration_ms <= 1.4
     assert groups[0].actual_end_ms <= 1000
@@ -158,7 +158,7 @@ def test_overfast_native_audio_falls_back_without_another_synthesis(tmp_path, mo
         requests.append(speed)
         return replacement
 
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))
     monkeypatch.setattr(pipeline, "_synthesize_and_trim_group_at_speed", native)
     stats = pipeline._apply_native_rate_resynthesis(groups, tmp_path)
     assert len(requests) == 1
@@ -177,7 +177,7 @@ def test_impossible_tail_fails_without_truncating_audio(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1000, 4000)]
     _arithmetic_audio(monkeypatch, groups)
     with pytest.raises(ValueError, match="without truncation"):
-        DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))._schedule_and_fit_groups(groups, tmp_path)
+        DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))._schedule_and_fit_groups(groups, tmp_path)
 
 
 @pytest.mark.parametrize("limit", [0.99, float("nan"), float("inf")])
@@ -189,7 +189,7 @@ def test_invalid_hard_speed_limit_is_rejected(limit):
 def test_residual_deadzone_skips_atempo_when_borrowing_absorbs_rounding(tmp_path, monkeypatch):
     groups = [_pacing_group(1, 0, 1000, 1040), _pacing_group(2, 1090, 3000, 500)]
     _arithmetic_audio(monkeypatch, groups)
-    DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts"))._schedule_and_fit_groups(groups, tmp_path)
+    DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", max_speed=1.40, speed=1.0))._schedule_and_fit_groups(groups, tmp_path)
     assert groups[0].atempo_factor == 1.0
     assert groups[0].fitted_path == groups[0].trimmed_path
 
@@ -224,7 +224,7 @@ def test_native_word_boundaries_use_only_residual_atempo(tmp_path, monkeypatch, 
     srt = tmp_path / "in.srt"
     srt.write_text(f"1\n00:00:00,000 --> 00:00:0{slot // 1000},{slot % 1000:03d}\n{text}\n", encoding="utf-8")
     out = tmp_path / "dub.wav"
-    result = DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False)).run(str(srt), str(out))
+    result = DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False, max_speed=1.40, speed=1.0)).run(str(srt), str(out))
     report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
     grp = report["groups"][0]
     assert len(synth.calls) == 2
@@ -250,7 +250,7 @@ def test_native_failure_and_insufficient_shortening_are_nonfatal(tmp_path, monke
     srt = tmp_path / "in.srt"
     srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n你好。\n", encoding="utf-8")
     out = tmp_path / "dub.wav"
-    DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False)).run(str(srt), str(out))
+    DubbingPipeline(DubbingConfig("gemini", "test", "", "test", trim_silence=False, max_speed=1.40, speed=1.0)).run(str(srt), str(out))
     report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
     assert len(synth.calls) == 2
     assert report["native_resynthesis_stats"]["fallback_to_atempo"] == 1
@@ -270,7 +270,7 @@ def test_native_skips_disabled_unsupported_and_low_speed(tmp_path, monkeypatch, 
 
 
 def test_native_raw_cache_keeps_original_hash_and_separates_request_rate():
-    config = DubbingConfig("edge", "", "", "edge-tts", voice="voice")
+    config = DubbingConfig("edge", "", "", "edge-tts", voice="voice", speed=1.0)
     pipeline = DubbingPipeline(config)
     seg = DubbingSegment(1, 0, 1000, "text")
     payload = {"v": "tts_raw_v2", "provider": "edge", "model": "edge-tts", "voice": "voice", "speed": 1.0,
@@ -287,7 +287,7 @@ def test_native_candidate_threshold_and_cached_rate_reuse(tmp_path, monkeypatch,
     monkeypatch.setattr("videocaptioner.core.dubbing.pipeline.create_speech_synthesizer", lambda config: synth)
     srt = tmp_path / "in.srt"
     srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n你好。\n", encoding="utf-8")
-    cfg = DubbingConfig("gemini", "test", "", "test", trim_silence=False)
+    cfg = DubbingConfig("gemini", "test", "", "test", trim_silence=False, max_speed=1.40, speed=1.0)
     pipeline = DubbingPipeline(cfg)
     for index in range(2):
         pipeline.run(str(srt), str(tmp_path / f"dub{index}.wav"), work_dir=str(tmp_path / "shared"))
@@ -304,7 +304,7 @@ def test_native_resynthesis_uses_concurrent_single_pass(tmp_path, monkeypatch):
 
     barrier = threading.Barrier(2)
     calls = []
-    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", tts_workers=2))
+    pipeline = DubbingPipeline(DubbingConfig("edge", "", "", "edge-tts", tts_workers=2, speed=1.0, max_speed=1.40))
     groups = [_pacing_group(1, 0, 1000, 1500), _pacing_group(2, 1000, 3000, 2600)]
     groups[1].tts_text = "再见。"
 
@@ -318,7 +318,7 @@ def test_native_resynthesis_uses_concurrent_single_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_synthesize_and_trim_group_at_speed", synthesize)
     stats = pipeline._apply_native_rate_resynthesis(groups, tmp_path)
     assert stats["accepted"] == 2
-    assert sorted(gid for gid, speed in calls) == [1, 2]
+    assert sorted(gid for gid, _speed in calls) == [1, 2]
 
 
 class FakeSynthesizer:

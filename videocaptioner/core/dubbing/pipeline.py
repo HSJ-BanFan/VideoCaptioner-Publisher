@@ -669,10 +669,12 @@ class DubbingPipeline:
         cursor = 0
         timeline_end = max(g.end_ms for g in groups)
         candidates: list[tuple[int, float, float]] = []
+        # A tighter cap must not disable native synthesis at that cap.
+        native_threshold = min(self.config.native_rate_min_speed, self.config.max_speed)
         for i, grp in enumerate(groups):
             plan = self._compute_group_plan(groups, i, cursor, timeline_end)
             cursor = plan.start_ms + int(round(grp.trimmed_duration_ms / max(1.0, plan.speed))) + plan.gap_ms
-            if plan.speed >= self.config.native_rate_min_speed:
+            if plan.speed >= native_threshold:
                 target = min(self.config.native_rate_max_speed, self.config.max_speed, plan.speed)
                 if target > 1.0:
                     candidates.append((i, target, round(self.config.speed * target, 3)))

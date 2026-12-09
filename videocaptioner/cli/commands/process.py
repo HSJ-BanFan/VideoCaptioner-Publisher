@@ -390,7 +390,7 @@ def _sync_subtitle_to_dubbing_plan(
     config: dict,
     args: Namespace,
 ) -> str:
-    """Update subtitle timestamps to match actual dubbed speech placement."""
+    """Keep source display timing for bilingual cues; sync target-only cues to dubbing."""
     import json
 
     from videocaptioner.core.asr.asr_data import ASRData
@@ -407,21 +407,23 @@ def _sync_subtitle_to_dubbing_plan(
         is_json_sub = Path(subtitle_path).suffix.lower() == ".json"
         layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
         has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
+        # Source-visible cues remain on the source clock even when Chinese TTS
+        # finishes early (or late). Do not project source words through dub slots.
+        preserve_source_timing = layout_str == "source-only" or (has_second and layout_str != "target-only")
         is_monolingual_output = (not has_second) or (is_json_sub and layout_str == "target-only")
-        # Prefer DubbingPipeline's post-WordBoundary display-split SRT for monolingual subtitles
-        if is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
+        # Keep the post-WordBoundary display path for dubbed target/monolingual output.
+        if not preserve_source_timing and is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
             return str(direct_srt)
 
-        if len(asr_data.segments) == len(rep_segs):
+        if not preserve_source_timing and len(asr_data.segments) == len(rep_segs):
             for seg, rep in zip(asr_data.segments, rep_segs):
                 s_ms = int(rep.get("dubbed_start_ms", seg.start_time))
                 e_ms = int(rep.get("dubbed_end_ms", seg.end_time))
                 if e_ms > s_ms:
                     seg.start_time = s_ms
                     seg.end_time = e_ms
-        else:
-            # Project each full bilingual cue through overlapping source slots. Splitting
-            # or merging TTS cues must never discard the English track.
+        elif not preserve_source_timing:
+            # Project target/monolingual cues when TTS has split or merged slots.
             anchors = [r for r in rep_segs if r.get("end_ms", 0) > r.get("start_ms", 0)]
             for seg in asr_data.segments:
                 matches = [r for r in anchors if r["start_ms"] < seg.end_time and r["end_ms"] > seg.start_time]

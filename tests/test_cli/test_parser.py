@@ -28,6 +28,15 @@ def test_native_rate_switch_is_hidden_and_overrides_config(command, capsys):
     assert "--no-native-rate" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("command", ["dub", "process"])
+def test_speed_limit_flag_is_configurable_without_changing_base_rate(command):
+    parser = build_parser()
+    args = parser.parse_args([command, "input.srt", "--max-speed", "1.1"])
+    overrides = _build_cli_overrides(args)["dubbing"]
+    assert overrides["max_speed"] == 1.1
+    assert "speed" not in overrides
+
+
 class TestMainParser:
     def test_no_args_tries_gui(self, monkeypatch):
         # No args: tries to launch GUI. Mock GUI import to avoid opening it in tests.
