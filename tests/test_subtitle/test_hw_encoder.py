@@ -58,6 +58,23 @@ def test_probe_is_a_real_bounded_encode_and_caches_result(monkeypatch):
     assert calls[0][1]["timeout"] <= 10
 
 
+def test_nvenc_probe_uses_a_supported_frame_size(monkeypatch):
+    """64x64 fails on the RTX 4050 even when the driver/API is compatible."""
+    ass_renderer._probe_encoder.cache_clear()
+
+    def run(cmd, **kwargs):
+        source = cmd[cmd.index("-i") + 1]
+        assert source == "color=s=256x256:r=1"
+        assert cmd[cmd.index("-frames:v") + 1] == "1"
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ass_renderer.subprocess, "run", run)
+    try:
+        assert ass_renderer._probe_encoder("ffmpeg", "h264_nvenc", 1, "driver")[0]
+    finally:
+        ass_renderer._probe_encoder.cache_clear()
+
+
 def test_successful_probe_uses_nvenc_options_without_x264_crf(monkeypatch, tmp_path):
     captured = []
     monkeypatch.setattr(ass_renderer, "probe_hardware_encoder", lambda *a: (True, ""))

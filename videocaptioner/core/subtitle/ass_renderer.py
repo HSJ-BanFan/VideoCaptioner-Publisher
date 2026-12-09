@@ -36,7 +36,9 @@ class FFmpegRenderError(RuntimeError):
 def _probe_encoder(ffmpeg: str, encoder: str, _file_stamp: int, _driver: str) -> tuple[bool, str]:
     """An encoder listing is insufficient: actually encode one disposable frame."""
     options = ["-preset", "p4"] if encoder == "h264_nvenc" else []
-    cmd = [ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=1",
+    # Some NVENC devices reject 64x64 despite working at production resolutions.
+    # Keep the probe tiny and bounded, but above that observed minimum.
+    cmd = [ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:r=1",
            "-frames:v", "1", "-an", "-c:v", encoder, *options, "-f", "null", "-"]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
