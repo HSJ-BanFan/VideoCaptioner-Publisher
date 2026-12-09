@@ -1,6 +1,11 @@
 """Root-level test configuration and shared fixtures."""
 
+import ast
+import json
 import os
+import re
+import sys
+from types import SimpleNamespace
 from typing import Dict, List
 
 import pytest
@@ -11,6 +16,47 @@ from videocaptioner.core.utils import cache
 
 # Disable cache for testing
 cache.disable_cache()
+
+
+@pytest.fixture
+def mock_llm_client(monkeypatch):
+    """Supply the offline service fixture referenced by split and Qt pipeline tests."""
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://offline.invalid/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "offline-model")
+    thread_module = sys.modules.get("videocaptioner.ui.thread.subtitle_thread")
+    if thread_module is not None:
+        monkeypatch.setattr(thread_module, "check_llm_connection", lambda *a: (True, "offline"))
+
+    def answer(messages, **kwargs):
+        user = next(m["content"] for m in messages if m["role"] == "user")
+        system = messages[0]["content"]
+        if user.startswith("Please use multiple <br>"):
+            text = user.split("\n", 1)[1]
+            units = re.findall(r"[\u4e00-\u9fff]|[^\s\u4e00-\u9fff]+\s*|\s+", text)
+            content = "<br>".join("".join(units[i:i + 12]) for i in range(0, len(units), 12))
+        elif "<input_subtitle>" in user:
+            value = re.search(r"<input_subtitle>(.*?)</input_subtitle>", user, re.DOTALL)
+            content = json.dumps(ast.literal_eval(value.group(1)), ensure_ascii=False)
+        else:
+            source = json.loads(user)
+            translated = {k: "离线翻译字幕" for k in source}
+            if '"src"' in system:
+                translated = {k: {"src": v, "tr": "离线翻译字幕"} for k, v in source.items()}
+            content = json.dumps(translated, ensure_ascii=False)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    for module in ["videocaptioner.core.split.split_by_llm", "videocaptioner.core.optimize.optimize",
+                   "videocaptioner.core.translate.llm_translator", "videocaptioner.core.llm.client"]:
+        monkeypatch.setattr(f"{module}.call_llm", answer)
+
+    def google_chunk(self, subtitle_chunk):
+        for item in subtitle_chunk:
+            item.translated_text = "离线翻译字幕"
+        return subtitle_chunk
+
+    monkeypatch.setattr("videocaptioner.core.translate.google_translator.GoogleTranslator._translate_chunk", google_chunk)
+    return answer
 
 
 @pytest.fixture

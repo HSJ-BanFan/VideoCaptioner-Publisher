@@ -1,10 +1,13 @@
 """Font discovery and loading utilities"""
 
+import math
+import os
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional, Union
 
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTCollection, TTFont
 from PIL import ImageFont
 
 from videocaptioner.config import FONTS_PATH
@@ -13,6 +16,110 @@ from videocaptioner.core.utils.logger import setup_logger
 FontType = Union[ImageFont.FreeTypeFont, ImageFont.ImageFont]
 
 logger = setup_logger("subtitle.font")
+
+
+@dataclass(frozen=True)
+class FontFace:
+    path: str
+    index: int
+    names: tuple[str, ...]
+    bold: bool
+    italic: bool
+
+
+class ConservativeFont(ImageFont.ImageFont):
+    """Measurement fallback when no usable font exists; never a 10px placeholder."""
+
+    def __init__(self, size: int):
+        self.size = size
+
+    def getbbox(self, text, *args, **kwargs):
+        return (0, 0, math.ceil(len(text) * self.size * 1.2), self.size)
+
+
+def _name_key(name: str) -> str:
+    return "".join(c for c in name.casefold() if c.isalnum())
+
+
+@lru_cache(maxsize=1024)
+def _font_faces(path: str) -> tuple[FontFace, ...]:
+    try:
+        if Path(path).suffix.lower() in {".ttc", ".otc"}:
+            with TTCollection(path, lazy=True) as collection:
+                count = len(collection.fonts)
+        else:
+            count = 1
+        faces = []
+        for index in range(count):
+            with TTFont(path, fontNumber=index, lazy=True) as font:
+                names = tuple(dict.fromkeys(
+                    r.toUnicode() for r in font["name"].names if r.nameID in {1, 4, 6, 16}
+                ))
+                os2 = font["OS/2"]
+                faces.append(FontFace(path, index, names, getattr(os2, "usWeightClass") >= 600, bool(getattr(os2, "fsSelection") & 1)))
+        return tuple(faces)
+    except Exception as exc:
+        logger.debug("Cannot inspect font %s: %s", path, exc)
+        return ()
+
+
+@lru_cache(maxsize=1)
+def _system_font_faces() -> tuple[FontFace, ...]:
+    if os.name == "nt":
+        folders = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"]
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            folders.append(Path(local) / "Microsoft/Windows/Fonts")
+    else:
+        folders = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path.home() / ".fonts",
+                   Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path.home() / "Library/Fonts"]
+    return tuple(face for folder in folders if folder.exists() for path in sorted(folder.rglob("*"))
+                 if path.suffix.lower() in {".ttf", ".otf", ".ttc", ".otc"}
+                 for face in _font_faces(str(path)))
+
+
+@lru_cache(maxsize=128)
+def resolve_font(font_name: str, bold: bool = False, italic: bool = False) -> Optional[FontFace]:
+    """Resolve family/style to a concrete file and collection face used by both metrics APIs."""
+    key = _name_key(font_name)
+    if font_name and Path(font_name).is_file():
+        candidates = _font_faces(font_name)
+    else:
+        builtin = tuple(face for item in get_builtin_fonts() for face in _font_faces(item["path"]))
+        candidates = tuple(f for f in builtin if key in {_name_key(n) for n in f.names})
+        if not candidates:
+            candidates = tuple(f for f in _system_font_faces() if key in {_name_key(n) for n in f.names})
+    if candidates:
+        return min(candidates, key=lambda f: (f.bold != bold, f.italic != italic, f.index))
+    # PIL accepts real filenames on other platforms; resolve the loaded path before measuring.
+    if font_name:
+        try:
+            loaded = ImageFont.truetype(font_name, 20)
+            faces = _font_faces(str(loaded.path))
+            if faces:
+                return faces[loaded.index]
+        except (OSError, ValueError):
+            pass
+    fallback = get_builtin_fonts()
+    if fallback:
+        faces = _font_faces(fallback[0]["path"])
+        if faces:
+            logger.warning("Cannot resolve font '%s'; measuring with %s", font_name, faces[0].path)
+            return faces[0]
+    logger.warning("Cannot resolve font '%s'; using conservative width bounds", font_name)
+    return None
+
+
+@lru_cache(maxsize=128)
+def font_coverage(font_name: str, bold: bool = False, italic: bool = False) -> frozenset[int]:
+    face = resolve_font(font_name, bold, italic)
+    if face:
+        try:
+            with TTFont(face.path, fontNumber=face.index, lazy=True) as font:
+                return frozenset(font.getBestCmap() or {})
+        except Exception as exc:
+            logger.warning("Cannot read glyph coverage for %s: %s", face.path, exc)
+    return frozenset()
 
 
 def _get_font_family_name(font_path: Path, font_index: int = 0) -> Optional[str]:
@@ -55,7 +162,9 @@ def get_builtin_fonts() -> tuple[Dict[str, str], ...]:
     builtin_fonts = []
 
     if FONTS_PATH.exists():
-        for font_file in FONTS_PATH.glob("*.[ot]tf*"):
+        for font_file in sorted(FONTS_PATH.iterdir()):
+            if font_file.suffix.lower() not in {".ttf", ".otf", ".ttc", ".otc"}:
+                continue
             family_name = _get_font_family_name(font_file)
             if family_name:
                 builtin_fonts.append({"name": family_name, "path": str(font_file)})
@@ -71,54 +180,19 @@ def get_builtin_fonts() -> tuple[Dict[str, str], ...]:
 
 
 @lru_cache(maxsize=64)
-def get_font(size: int, font_name: str = "") -> FontType:
-    """Get font object (built-in fonts first, then system fonts)"""
-    if font_name:
-        builtin_fonts = get_builtin_fonts()
-        for builtin in builtin_fonts:
-            if builtin["name"] == font_name:
-                try:
-                    font = ImageFont.truetype(builtin["path"], size)
-                    logger.debug(f"Loaded built-in font: '{font_name}'")
-                    return font
-                except Exception as e:
-                    logger.warning(f"Failed to load built-in font: {e}")
-                    break
-
+def get_font(size: int, font_name: str = "", bold: bool = False, italic: bool = False) -> FontType:
+    """Load the resolved face at the requested size, or provide conservative measurements."""
+    face = resolve_font(font_name, bold, italic)
+    if face:
         try:
-            font = ImageFont.truetype(font_name, size)
-            logger.debug(f"Loaded system font: '{font_name}'")
-            return font
-        except (OSError, IOError):
-            logger.warning(f"Cannot load font '{font_name}', using fallback")
-
-    fallback_fonts = [f["name"] for f in get_builtin_fonts()]
-    fallback_fonts.extend(
-        [
-            "PingFang SC",
-            "Hiragino Sans GB",
-            "Microsoft YaHei",
-            "SimHei",
-            "Arial Unicode MS",
-            "Arial",
-            "Helvetica",
-        ]
-    )
-
-    for fallback in fallback_fonts:
-        try:
-            font = ImageFont.truetype(fallback, size)
-            logger.debug(f"Using fallback font: '{fallback}'")
-            return font
-        except Exception:
-            continue
-
-    logger.warning("All fallback fonts failed, using default")
-    return ImageFont.load_default()
+            return ImageFont.truetype(face.path, max(1, size), index=face.index)
+        except OSError as exc:
+            logger.warning("Cannot load %s: %s; using conservative width bounds", face.path, exc)
+    return ConservativeFont(max(1, size))
 
 
 @lru_cache(maxsize=128)
-def get_ass_to_pil_ratio(font_name: str) -> float:
+def get_ass_to_pil_ratio(font_name: str, bold: bool = False, italic: bool = False) -> float:
     """
     Get ASS to PIL font size conversion ratio
 
@@ -131,35 +205,16 @@ def get_ass_to_pil_ratio(font_name: str) -> float:
     Returns:
         Conversion ratio (typically 1.4-1.5 for CJK fonts)
     """
-    # Find font file
-    font_path = None
-    for ext in [".ttf", ".otf", ".ttc"]:
-        candidates = list(FONTS_PATH.glob(f"**/{font_name}*{ext}"))
-        if candidates:
-            font_path = candidates[0]
-            break
-
-    if not font_path:
-        candidates = list(FONTS_PATH.glob(f"**/*{font_name}*"))
-        if candidates:
-            font_path = candidates[0]
-
-    # Default ratio for most CJK fonts
-    if not font_path:
-        logger.debug(f"Font file not found: {font_name}, using default ratio 1.448")
-        return 1.448
-
+    face = resolve_font(font_name, bold, italic)
+    if face is None:
+        return 1.0
     try:
-        font = TTFont(str(font_path))
-        units_per_em = font["head"].unitsPerEm  # type: ignore
-        win_ascent = font["OS/2"].usWinAscent  # type: ignore
-        win_descent = font["OS/2"].usWinDescent  # type: ignore
-        ratio = (win_ascent + win_descent) / units_per_em
-        logger.debug(f"Font metrics for {font_name}: ratio={ratio:.3f}")
-        return ratio
+        with TTFont(face.path, fontNumber=face.index) as font:
+            ratio = (getattr(font["OS/2"], "usWinAscent") + getattr(font["OS/2"], "usWinDescent")) / getattr(font["head"], "unitsPerEm")
+            return ratio if ratio > 0 else 1.0
     except Exception as e:
         logger.warning(f"Failed to read font metrics for {font_name}: {e}")
-        return 1.448
+        return 1.0
 
 
 def clear_font_cache():
@@ -167,4 +222,8 @@ def clear_font_cache():
     get_builtin_fonts.cache_clear()
     get_font.cache_clear()
     get_ass_to_pil_ratio.cache_clear()
+    resolve_font.cache_clear()
+    _system_font_faces.cache_clear()
+    _font_faces.cache_clear()
+    font_coverage.cache_clear()
     logger.debug("Font cache cleared")

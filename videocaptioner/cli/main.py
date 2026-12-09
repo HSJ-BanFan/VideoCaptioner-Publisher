@@ -849,7 +849,11 @@ def _load_config(args: argparse.Namespace) -> dict:
             output.warn(f"Config file not found: {config_path}, using defaults")
             config_path = None
     cli_overrides = _build_cli_overrides(args)
-    return build_config(cli_overrides=cli_overrides, config_path=config_path)
+    config = build_config(cli_overrides=cli_overrides, config_path=config_path)
+    if getattr(args, "command", None) in {"subtitle", "dub", "process"}:
+        from videocaptioner.core.llm.client import configure_llm_timeout
+        configure_llm_timeout(config["llm"].get("timeout", 90.0))
+    return config
 
 
 def _run_transcribe(args: argparse.Namespace) -> int:

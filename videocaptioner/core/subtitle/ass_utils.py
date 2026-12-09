@@ -1,11 +1,15 @@
 """ASS subtitle utilities with accurate text width calculation"""
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Optional
 
-from .font_utils import get_ass_to_pil_ratio, get_font
-from .text_utils import is_mainly_cjk, wrap_text
+from videocaptioner.core.utils.logger import setup_logger
+
+from .font_utils import font_coverage, get_ass_to_pil_ratio, get_font, resolve_font
+
+logger = setup_logger("subtitle.wrap")
 
 
 @dataclass
@@ -29,6 +33,7 @@ class AssStyle:
     margin_r: int = 10  # Right margin
     margin_v: int = 10  # Vertical margin
     spacing: float = 0.0  # Character spacing
+    scale_x: float = 100.0
 
 
 @dataclass
@@ -161,6 +166,7 @@ def parse_ass_info(ass_content: str) -> AssInfo:
                             else 0.0
                         ),
                     )
+                    style.scale_x = float(parts[field_map["ScaleX"]]) if "ScaleX" in field_map else 100.0
                     styles[style.name] = style
                 except (ValueError, IndexError, KeyError):
                     pass
@@ -177,46 +183,110 @@ def parse_ass_info(ass_content: str) -> AssInfo:
 
 
 def wrap_ass_text(
-    text: str, max_width: int, font_name: str, font_size: int, spacing: float = 0.0
+    text: str, max_width: int, font_name: str, font_size: int, spacing: float = 0.0,
+    bold: bool = False, scale_x: float = 100.0, italic: bool = False,
 ) -> str:
-    """
-    Wrap text using actual font rendering (accurate width calculation)
-
-    Note: ASS font size is based on Windows line height, while PIL uses em square.
-    We need to convert ASS font size to PIL font size for accurate measurement.
-
-    For most fonts: PIL_size = ASS_size / ratio, where ratio ≈ 1.4-1.5
-
-    Args:
-        text: Text to wrap
-        max_width: Maximum width in pixels
-        font_name: Font name for rendering
-        font_size: Font size (ASS font size, will be converted to PIL size)
-        spacing: Character spacing in ASS (affects text width)
-
-    Returns:
-        Wrapped text with \\N line breaks
-    """
-    # 已有换行符或空文本，直接返回
-    if not text or "\\N" in text:
+    """Fit every line with resolved metrics, preserving tags and intact Latin tokens."""
+    if not text:
         return text
+    if max_width <= 0 or scale_x <= 0:
+        raise ValueError("ASS text needs a positive display width and ScaleX")
+    defaults = (font_name, float(font_size), bold, italic, spacing, scale_x)
+    name, size, weight, slant, gap, stretch = defaults
+    pending = ""
+    glyphs: list[tuple[str, str, float]] = []
+    lines = []
 
-    # 只处理 CJK 文本（英文由 FFmpeg ASS 引擎自动换行）
-    if not is_mainly_cjk(text):
-        return text
+    def flush():
+        nonlocal glyphs
+        lines.extend(_wrap_ass_glyphs(glyphs, max_width, stretch))
+        glyphs = []
 
-    # Convert ASS font size to PIL font size
-    # ASS uses Windows line height, PIL uses em square
-    ratio = get_ass_to_pil_ratio(font_name)
-    pil_font_size = int(round(font_size / ratio))
+    for token in re.findall(r"\{[^}]*\}|\\[Nnh]|.", text, re.DOTALL):
+        if token.startswith("{"):
+            pending += token
+            for key, value in re.findall(r"\\(fscx|fsp|fn|fs|b|i|r)([^\\}]*)", token):
+                if key == "r":
+                    name, size, weight, slant, gap, stretch = defaults
+                elif key == "fn":
+                    name = value or defaults[0]
+                else:
+                    try:
+                        number = float(value)
+                    except ValueError:
+                        continue
+                    if key == "fs":
+                        size = max(1.0, number)
+                    elif key == "b":
+                        weight = number != 0
+                    elif key == "i":
+                        slant = number != 0
+                    elif key == "fsp":
+                        gap = number
+                    elif key == "fscx":
+                        stretch = max(1.0, number)
+            continue
+        if token in {r"\N", r"\n", "\n"}:
+            flush()
+            continue
+        char = "\u00a0" if token == r"\h" else token
+        ratio = get_ass_to_pil_ratio(name, weight, slant)
+        font = get_font(math.ceil(size / ratio), name, weight, slant)
+        box = font.getbbox(char)
+        width = float(box[2] - box[0])
+        if ord(char) not in font_coverage(name, weight, slant):
+            # libass may select another font for this glyph. A full ASS-size em
+            # bound avoids using the narrow .notdef glyph from the measuring font.
+            width = max(width, size * 1.2)
+        face = resolve_font(name, weight, slant)
+        if face and (weight != face.bold or slant != face.italic):
+            width *= 1.08
+        glyphs.append((pending + token, char, max(0.0, (width + gap) * stretch / 100)))
+        pending = ""
+    flush()
+    return r"\N".join(lines) + pending
 
-    # Load font with converted size and call wrap function
-    # Pass spacing directly to wrap_text for accurate width calculation
-    font = get_font(pil_font_size, font_name)
-    lines = wrap_text(text, font, max_width, spacing=spacing)
 
-    # 用 \N 连接各行（ASS 格式的换行符）
-    return "\\N".join(lines)
+def _wrap_ass_glyphs(glyphs: list[tuple[str, str, float]], width: int, scale_x: float) -> list[str]:
+    if not glyphs:
+        return [""]
+    lines = []
+    start = 0
+    closing = "，。！？；：、,.!?;:）)]】》」』"
+    opening = "（([【《「『"
+    latin = re.compile(r"[A-Za-z0-9_×.+\-/'’%]")
+    while start < len(glyphs):
+        end = start
+        used = 0.0
+        while end < len(glyphs) and used + glyphs[end][2] <= width:
+            used += glyphs[end][2]
+            end += 1
+        if end == len(glyphs):
+            lines.append("".join(g[0] for g in glyphs[start:end]))
+            break
+        candidates = [c for c in range(start + 1, end + 1)
+                      if glyphs[c][1] not in closing and glyphs[c - 1][1] not in opening
+                      and "\u00a0" not in {glyphs[c][1], glyphs[c - 1][1]}
+                      and not (latin.fullmatch(glyphs[c - 1][1]) and latin.fullmatch(glyphs[c][1]))]
+        punct = [c for c in candidates if c - start >= (end - start) * 0.55 and glyphs[c - 1][1] in closing]
+        spaces = [c for c in candidates if glyphs[c - 1][1].isspace() and glyphs[c - 1][1] != "\u00a0"]
+        cut = (punct or spaces or candidates)[-1] if (punct or spaces or candidates) else start
+        if cut == start:
+            cut = max(start + 1, end)
+            while cut < len(glyphs) and latin.fullmatch(glyphs[cut - 1][1]) and latin.fullmatch(glyphs[cut][1]):
+                cut += 1
+            token_width = sum(g[2] for g in glyphs[start:cut])
+            fitted = scale_x * min(1.0, width / max(1.0, token_width)) * 0.97
+            logger.warning("Overwide ASS token scaled to %.1f%% to fit %dpx", fitted, width)
+            value = "".join(g[0] for g in glyphs[start:cut])
+            factor = min(1.0, width / max(1.0, token_width)) * 0.97
+            value = re.sub(r"\\fscx(\d+(?:\.\d+)?)",
+                           lambda m: r"\fscx" + f"{float(m[1]) * factor:.2f}", value)
+            lines.append(r"{\fscx" + f"{fitted:.2f}" + "}" + value + r"{\fscx" + f"{scale_x:.2f}" + "}")
+        else:
+            lines.append("".join(g[0] for g in glyphs[start:cut]))
+        start = cut
+    return lines
 
 
 def auto_wrap_ass_file(
@@ -249,8 +319,6 @@ def auto_wrap_ass_file(
     if video_width is None:
         video_width = ass_info.video_width
 
-    # 使用95%宽度作为最大文本宽度
-    max_text_width = int(video_width * 0.95)
 
     def process_dialogue_line(match):
         """处理每一行对话"""
@@ -264,13 +332,19 @@ def auto_wrap_ass_file(
         # 获取该样式对应的字体信息
         style = ass_info.get_style(style_name)
         text_part = match.group(1)
+        fields = full_line.split(",", 9)
+        left = int(fields[5] or 0) or style.margin_l
+        right = int(fields[6] or 0) or style.margin_r
+        safety = math.ceil(2 * style.outline + abs(style.shadow) + 8)
+        max_text_width = video_width - left - right - safety
 
         # 使用实际字体渲染进行换行（考虑字符间距）
         wrapped_text = wrap_ass_text(
-            text_part, max_text_width, style.font_name, style.font_size, style.spacing
+            text_part, max_text_width, style.font_name, style.font_size, style.spacing,
+            bold=style.bold != 0, scale_x=style.scale_x, italic=style.italic != 0,
         )
 
-        return full_line.replace(text_part, wrapped_text)
+        return ",".join(fields[:9]) + "," + wrapped_text
 
     # 匹配All对话行的文本部分（第10个字段）
     # Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
