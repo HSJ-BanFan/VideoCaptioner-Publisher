@@ -185,6 +185,22 @@ videocaptioner dub input.srt --video video.mp4 \
 
 命令会额外生成 `*.dubbing.json` 报告，记录每句使用的说话人、音色、生成时长、变速倍数和时间轴 warning。
 
+#### 配音加速上限
+
+默认基础速率为 `speed = 1.05`；对云希/晓晓，等同于 Edge 的 `+5%`。系统先按基础速率合成并测量实际时长，正常或较短的句子保持基础速率，不再额外加速，也不主动减速填满时间窗。超时句仍按既有规则借用前后空间、有限加速、顺延并警告；无法在总时间轴内容纳时明确失败，不截断语音。双语显示继续采用源字幕时间。
+
+默认 `max_speed = 1.20`，表示相对首次基础合成并裁剪首尾静音后的音频，**最终额外有效加速最多 20%**。原生加速与后处理变速共用这个预算，不是每层各加 20%，也不是全片固定额外加速 20%。基础速率为 1.05 时，原生重合成请求最高可能达到 `1.05 × 1.20 = 1.26`（Edge `+26%`），不是绝对限制在 Edge `+20%`；请求倍率仍需经过实测时长门禁。基础速率与额外加速上限可分别配置。
+
+```toml
+[dubbing]
+speed = 1.05
+max_speed = 1.20
+```
+
+可用 `videocaptioner config set dubbing.speed 1.05` 和 `videocaptioner config set dubbing.max_speed 1.20` 持久设置，或用 `dub --speed 1.05 --max-speed 1.20` 单次覆盖。`process` 的基础速率通过配置文件设置，上限也支持 `--max-speed 1.20`；环境变量 `VIDEOCAPTIONER_TTS_MAX_SPEED=1.20` 可覆盖上限。优先级仍为命令行 > 环境变量 > 配置文件 > 默认值。已有配置若显式写了基础速率 `1.0` 或上限 `1.40`，仍会使用旧值，需要主动调整；历史成片不会因此改变。
+
+降低上限可能增加超时告警或失败，不能保证每句都在上限内严格贴合原句窗口。`natural` 模式仍保留原有 1.25 倍模式上限，但不会提高更低的配置值；未覆盖配置时三个拟合模式默认都限制在 1.20 倍。
+
 ---
 
 ### `process` — 全流程处理
@@ -289,7 +305,7 @@ videocaptioner doctor --json   # Agent/CI 友好的 JSON 输出
 | `VIDEOCAPTIONER_TTS_WORKERS` | 并发 TTS 请求数 |
 | `VIDEOCAPTIONER_DUB_TIMING` | 配音时间轴策略 |
 | `VIDEOCAPTIONER_DUB_AUDIO_MODE` | 原声处理方式 |
-| `VIDEOCAPTIONER_TTS_MAX_SPEED` | 配音最大变速倍数 |
+| `VIDEOCAPTIONER_TTS_MAX_SPEED` | 相对基础音频的最终额外有效加速上限，默认 `1.20`；原生加速与后处理共用 |
 | `VIDEOCAPTIONER_TTS_REWRITE_TOO_LONG` | 是否启用 LLM 缩短过长台词 |
 
 ### 配置文件
@@ -331,6 +347,8 @@ service = "bing"
 preset = "edge-cn-female"
 api_key = ""
 voice = "xiaoxiao"
+speed = 1.05
+max_speed = 1.20
 timing = "balanced"
 audio_mode = "replace"
 tts_workers = 5

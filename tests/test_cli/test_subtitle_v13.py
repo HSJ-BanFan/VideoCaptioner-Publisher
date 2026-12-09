@@ -775,8 +775,8 @@ def test_sync_subtitle_to_dubbing_plan_handles_json_monolingual_and_bilingual(tm
     )
     assert bi_synced == str(bi_out.with_suffix(".json"))
     cue = json.loads(Path(bi_synced).read_text(encoding="utf-8"))["1"]
-    assert cue["start_time"] == 100
-    assert cue["end_time"] == 3800
+    assert cue["start_time"] == 0
+    assert cue["end_time"] == 4000
     assert cue["translated_subtitle"] == "这感觉不太对"
     assert cue["original_subtitle"] == "This feels wrong."
 

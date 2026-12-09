@@ -101,7 +101,7 @@ def test_sync_unequal_count_preserves_bilingual_tracks(tmp_path, layout):
     assert Path(synced).suffix == ".json"
     assert [s.text for s in data.segments] == ["English source 0", "English source 1"]
     assert [s.translated_text for s in data.segments] == ["中文译文0", "中文译文1"]
-    assert [(s.start_time, s.end_time) for s in data.segments] == [(100, 1300), (1300, 2500)]
+    assert [(s.start_time, s.end_time) for s in data.segments] == [(0, 1000), (1000, 2000)]
 
 
 @pytest.mark.parametrize("layout,primary,secondary", [

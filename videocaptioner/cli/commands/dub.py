@@ -112,7 +112,7 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
             profile.voice = normalize_dubbing_voice(provider, resolved["model"], profile.voice)
     fit_mode, max_speed = _resolve_timing(config)
     mix_original_audio, original_audio_volume = _resolve_audio_mix(config)
-    configured_speed = float(get(config, "dubbing.speed", 1.0))
+    configured_speed = float(get(config, "dubbing.speed", 1.05))
     preset_name = get(config, "dubbing.preset", "")
     if preset_name and abs(configured_speed - 1.0) < 1e-6:
         configured_speed = get_dubbing_preset(preset_name).default_speed
@@ -199,7 +199,7 @@ def _resolve_provider(value: str) -> DubbingProvider:
 def _resolve_timing(config: dict) -> tuple[FitMode, float]:
     timing = get(config, "dubbing.timing", "balanced")
     explicit_fit = get(config, "dubbing.fit_mode", None)
-    explicit_max_speed = float(get(config, "dubbing.max_speed", 1.40))
+    explicit_max_speed = float(get(config, "dubbing.max_speed", 1.20))
     if timing == "none":
         return "none", explicit_max_speed
     fit_mode: FitMode = "tempo" if explicit_fit not in {"tempo", "none"} else explicit_fit

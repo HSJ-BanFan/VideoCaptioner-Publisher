@@ -102,7 +102,7 @@ class DubbingConfig:
     voice: str = ""
     response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
     sample_rate: int = 32000
-    speed: float = 1.0
+    speed: float = 1.05
     gain: float = 0
     timeout: int = 90
     use_cache: bool = True
@@ -110,7 +110,7 @@ class DubbingConfig:
     speaker_profiles: dict[str, SpeakerProfile] = field(default_factory=dict)
     style_prompt: str = ""
     fit_mode: FitMode = "tempo"
-    max_speed: float = 1.40  # Hard effective shortening limit, including native rate and atempo.
+    max_speed: float = 1.20  # Hard effective shortening limit, including native rate and atempo.
     target_padding_ms: int = 80
     merge_phrases: bool = True
     trim_silence: bool = True

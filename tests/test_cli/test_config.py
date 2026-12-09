@@ -22,21 +22,46 @@ def test_default_dubbing_uses_keyless_edge_tts():
     assert DEFAULTS["dubbing"]["api_key"] == ""
     assert DEFAULTS["dubbing"]["voice"] == "zh-CN-XiaoxiaoNeural"
     assert DEFAULTS["dubbing"]["display_max_cjk"] == 24
-    assert DEFAULTS["dubbing"]["max_speed"] == 1.40
+    assert DEFAULTS["dubbing"]["max_speed"] == 1.20
+    assert DEFAULTS["dubbing"]["speed"] == 1.05
     assert DEFAULTS["dubbing"]["max_early_borrow_ms"] == 450
     assert DEFAULTS["dubbing"]["max_lookahead_push_ms"] == 650
     assert DEFAULTS["dubbing"]["native_rate_resynthesis"] is True
 
 
-@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 1.4), ("natural", 1.25)])
+@pytest.mark.parametrize("timing,expected", [("balanced", 1.2), ("strict", 1.2), ("natural", 1.2)])
 def test_pacing_timing_config_defaults(timing, expected):
     from videocaptioner.cli.commands.dub import _build_dubbing_config
 
     cfg = _build_dubbing_config(build_config(cli_overrides={"dubbing": {"timing": timing}}), {})
     assert cfg.max_speed == expected
+    assert cfg.speed == 1.05
     assert cfg.max_early_borrow_ms == 450
     assert cfg.max_lookahead_push_ms == 650
     assert cfg.native_rate_resynthesis is True
+
+
+@pytest.mark.parametrize("timing,expected", [("balanced", 1.4), ("strict", 1.4), ("natural", 1.25)])
+def test_explicit_speed_limit_preserves_existing_timing_modes(tmp_path, monkeypatch, timing, expected):
+    from videocaptioner.cli.commands.dub import _build_dubbing_config
+
+    for name in ("VIDEOCAPTIONER_TTS_MAX_SPEED", "VIDEOCAPTIONER_DUB_TIMING"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = build_config(config_path=tmp_path / "missing.toml",
+                       cli_overrides={"dubbing": {"timing": timing, "max_speed": 1.4}})
+    assert _build_dubbing_config(cfg, {}).max_speed == expected
+
+
+def test_speed_limit_file_environment_and_cli_priority(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIDEOCAPTIONER_TTS_MAX_SPEED", raising=False)
+    path = tmp_path / "config.toml"
+    path.write_text('[dubbing]\nmax_speed = 1.15\n', encoding="utf-8")
+    assert build_config(config_path=path)["dubbing"]["max_speed"] == 1.15
+    monkeypatch.setenv("VIDEOCAPTIONER_TTS_MAX_SPEED", "1.2")
+    assert build_config(config_path=path)["dubbing"]["max_speed"] == 1.2
+    cfg = build_config(config_path=path, cli_overrides={"dubbing": {"max_speed": 1.1}})
+    assert cfg["dubbing"]["max_speed"] == 1.1
+    assert cfg["dubbing"]["speed"] == 1.05
 
 
 def test_v13_subtitle_and_translate_defaults():
