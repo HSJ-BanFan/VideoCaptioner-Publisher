@@ -59,9 +59,18 @@ def run(args: Namespace, config: dict) -> int:
         if not quiet:
             output.info("Audio file detected, skipping video synthesis")
 
-    # Pre-flight validation
+    from videocaptioner.core.caption_source import select_caption_source
+    source_review = getattr(args, "source_review", None)
+    source = select_caption_source(
+        path, Path(source_review) if source_review else None,
+        language=getattr(args, "language", None) or get(config, "transcribe.language", "auto"),
+    )
+    # Pre-flight validation: verified author captions do not require an ASR engine.
     from videocaptioner.cli.validators import validate_dubbing, validate_process
-    if not validate_process(config, no_synthesize=no_synthesize):
+    valid = (validate_process(config, no_synthesize=no_synthesize)
+             if source.kind == "asr"
+             else validate_process(config, no_synthesize=no_synthesize, needs_asr=False))
+    if not valid:
         return EXIT.USAGE_ERROR
     if do_dub and not validate_dubbing(
         config,
@@ -71,6 +80,13 @@ def run(args: Namespace, config: dict) -> int:
         return EXIT.USAGE_ERROR
 
     out_arg = getattr(args, "output", None)
+    protected_source_paths = {path.resolve()}
+    if source.subtitle:
+        protected_source_paths.add(source.subtitle.resolve())
+        protected_source_paths.add(Path(source_review or path.with_suffix(".caption-source.json")).resolve())
+    if out_arg and source.subtitle and Path(out_arg).resolve() in protected_source_paths:
+        output.error("Output must not overwrite the reviewed author subtitle or source review")
+        return EXIT.USAGE_ERROR
     if out_arg:
         out_path = Path(out_arg)
         # If it looks like a file path (has extension), use its parent as dir
@@ -119,6 +135,13 @@ def run(args: Namespace, config: dict) -> int:
             candidate_sub = out_dir / f"{path.stem}_asr.srt"
         subtitle_path = str(candidate_sub)
         tr_format = default_sub_ext
+    if source.subtitle and Path(subtitle_path).resolve() in protected_source_paths:
+        subtitle_path = str(out_dir / f"{path.stem}_source.{tr_format}")
+    if source.subtitle and any(p.resolve() in protected_source_paths for p in (
+        Path(subtitle_path), Path(subtitle_path).with_suffix(".caption-selection.json"),
+    )):
+        output.error("Working subtitle path conflicts with reviewed source or review")
+        return EXIT.USAGE_ERROR
 
     tr_args = Namespace(
         input=str(path), output=subtitle_path, format=tr_format, word_timestamps=need_word_ts,
@@ -130,10 +153,26 @@ def run(args: Namespace, config: dict) -> int:
         whisper_api_base=getattr(args, "whisper_api_base", None),
         whisper_model=None, whisper_prompt=None,
     )
-    from videocaptioner.cli.commands.transcribe import run as transcribe_run
-    ret = transcribe_run(tr_args, config)
-    if ret != 0:
-        return ret
+    if source.subtitle is not None:
+        from videocaptioner.core.asr.asr_data import ASRData
+        ASRData.from_subtitle_file(str(source.subtitle)).save(subtitle_path)
+    else:
+        from videocaptioner.cli.commands.transcribe import run as transcribe_run
+        ret = transcribe_run(tr_args, config)
+        if ret != 0:
+            return ret
+    import json
+
+    from videocaptioner.core.caption_source import file_sha256
+    Path(subtitle_path).with_suffix(".caption-selection.json").write_text(json.dumps({
+        "source_type": source.kind, "reason": source.reason,
+        "source_review": str(source_review or path.with_suffix(".caption-source.json")),
+        "input_subtitle": str(source.subtitle) if source.subtitle else None,
+        "subtitle_sha256": file_sha256(Path(subtitle_path)),
+        "asr_engine": get(config, "transcribe.asr", "bijian") if source.kind == "asr" else None,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not quiet:
+        output.info(source.reason)
     current_step += 1
 
     # Step 2: Subtitle (optimize + translate)
@@ -153,6 +192,11 @@ def run(args: Namespace, config: dict) -> int:
             processed_ext = out_fmt if is_subtitle_only else "srt"
             processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
             sub_format = out_fmt
+        if source.subtitle and Path(processed_path).resolve() in protected_source_paths:
+            processed_path = str(out_dir / f"{path.stem}_localized.{sub_format}")
+        if source.subtitle and Path(processed_path).resolve() in protected_source_paths:
+            output.error("Processed output conflicts with reviewed source or review")
+            return EXIT.USAGE_ERROR
         resolved_metadata_file = str(
             getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or ""
         )

@@ -1,4 +1,5 @@
 import datetime
+from dataclasses import fields
 from pathlib import Path
 from typing import Optional
 
@@ -7,6 +8,7 @@ from videocaptioner.core.entities import (
     LANGUAGES,
     FullProcessTask,
     LLMServiceEnum,
+    ParakeetConfig,
     SubtitleConfig,
     SubtitleTask,
     SynthesisConfig,
@@ -70,6 +72,10 @@ class TaskFactory:
             need_word_time_stamp = False
             output_path = str(Path(file_path).parent / f"{file_name}.srt")
 
+        parakeet = ParakeetConfig(**{item.name: getattr(cfg, "parakeet_" + item.name).value
+                                    for item in fields(ParakeetConfig)})
+        if not parakeet.report_path:
+            parakeet.report_path = str(Path(output_path).with_suffix(".parakeet.json"))
         config = TranscribeConfig(
             transcribe_model=cfg.transcribe_model.value,
             transcribe_language=LANGUAGES[cfg.transcribe_language.value.value],
@@ -93,6 +99,7 @@ class TaskFactory:
             faster_whisper_ff_mdx_kim2=cfg.faster_whisper_ff_mdx_kim2.value,
             faster_whisper_one_word=cfg.faster_whisper_one_word.value,
             faster_whisper_prompt=cfg.faster_whisper_prompt.value,
+            parakeet=parakeet,
         )
 
         task = TranscribeTask(

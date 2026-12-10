@@ -97,6 +97,34 @@ def test_download_passes_proxy_to_ytdlp(monkeypatch) -> None:
     assert ydl_opts["proxy"] == "http://127.0.0.1:7897"
 
 
+def test_download_manual_candidates_exclude_auto_tracks(monkeypatch, tmp_path) -> None:
+    mock_ytdl = _mock_ytdl(monkeypatch)
+    instance = mock_ytdl.YoutubeDL.return_value.__enter__.return_value
+    instance.extract_info.return_value = {
+        "language": "en-US", "subtitles": {"en": [{"ext": "vtt"}]},
+        "automatic_captions": {"en-orig": [{"ext": "vtt"}]},
+    }
+    assert download.run(Namespace(url="https://example.invalid/video", output=str(tmp_path),
+                                  quiet=True, manual_subtitles=True), {}) == EXIT.SUCCESS
+    initial = mock_ytdl.YoutubeDL.call_args[0][0]
+    assert initial["writeautomaticsub"] is False
+    selected = instance.params.update.call_args[0][0]
+    assert selected["writeautomaticsub"] is False
+    assert selected["writesubtitles"] is True
+    assert selected["subtitleslangs"] == ["en"]
+
+
+def test_unavailable_manual_candidate_does_not_block_media(monkeypatch, tmp_path) -> None:
+    mock_ytdl = _mock_ytdl(monkeypatch)
+    instance = mock_ytdl.YoutubeDL.return_value.__enter__.return_value
+    instance.extract_info.return_value = {"language": "en", "subtitles": {"en": [{"ext": "vtt"}]}}
+    instance.download.side_effect = [RuntimeError("Unable to download video subtitles for 'en': HTTP 403"), None]
+    assert download.run(Namespace(url="https://example.invalid/video", output=str(tmp_path),
+                                  quiet=True, manual_subtitles=True), {}) == EXIT.SUCCESS
+    assert instance.download.call_count == 2
+    assert instance.params.update.call_args[0][0] == {"writesubtitles": False, "writeautomaticsub": False}
+
+
 def test_download_hints_for_outdated_ytdlp(monkeypatch, capsys) -> None:
     mock_ytdl = _mock_ytdl(monkeypatch)
     mock_instance = mock_ytdl.YoutubeDL.return_value.__enter__.return_value

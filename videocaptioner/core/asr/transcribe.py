@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING, Union
+
 from videocaptioner.core.asr.asr_data import ASRData
 from videocaptioner.core.asr.bcut import BcutASR
 from videocaptioner.core.asr.chunked_asr import ChunkedASR
@@ -6,6 +8,9 @@ from videocaptioner.core.asr.jianying import JianYingASR
 from videocaptioner.core.asr.whisper_api import WhisperAPI
 from videocaptioner.core.asr.whisper_cpp import WhisperCppASR
 from videocaptioner.core.entities import TranscribeConfig, TranscribeModelEnum
+
+if TYPE_CHECKING:
+    from videocaptioner.core.asr.parakeet_v3 import ParakeetV3ASR
 
 
 def transcribe(audio_path: str, config: TranscribeConfig, callback=None) -> ASRData:
@@ -36,13 +41,13 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None) -> ASRD
     asr_data = asr.run(callback=callback)
 
     # Optimize subtitle timing if not using word timestamps
-    if not config.need_word_time_stamp:
+    if not config.need_word_time_stamp and config.transcribe_model != TranscribeModelEnum.PARAKEET_V3:
         asr_data.optimize_timing()
 
     return asr_data
 
 
-def _create_asr_instance(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
+def _create_asr_instance(audio_path: str, config: TranscribeConfig) -> Union[ChunkedASR, "ParakeetV3ASR"]:
     """Create appropriate ASR instance based on configuration.
 
     Args:
@@ -53,6 +58,11 @@ def _create_asr_instance(audio_path: str, config: TranscribeConfig) -> ChunkedAS
         ChunkedASR: Chunked ASR instance ready to run
     """
     model_type = config.transcribe_model
+
+    if model_type == TranscribeModelEnum.PARAKEET_V3:
+        from videocaptioner.core.asr.parakeet_v3 import ParakeetV3ASR
+
+        return ParakeetV3ASR(audio_path, config.parakeet, config.need_word_time_stamp)
 
     if model_type == TranscribeModelEnum.JIANYING:
         return _create_jianying_asr(audio_path, config)

@@ -10,10 +10,13 @@ Config priority (highest to lowest):
 import os
 import sys
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from platformdirs import user_config_dir
+
+from videocaptioner.core.entities import ParakeetConfig
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -32,6 +35,14 @@ CONFIG_FILE = CONFIG_DIR / "config.toml"
 # Environment variable mappings: env var name → config dotted key
 # Supports both OpenAI standard names and VIDEOCAPTIONER_ prefixed names
 ENV_MAP: Dict[str, str] = {
+    "VIDEOCAPTIONER_PARAKEET_MODEL_DIR": "transcribe.parakeet.model_dir",
+    "VIDEOCAPTIONER_PARAKEET_DEVICE": "transcribe.parakeet.device",
+    "VIDEOCAPTIONER_PARAKEET_CUDA_LIB_DIR": "transcribe.parakeet.cuda_lib_dir",
+    "VIDEOCAPTIONER_PARAKEET_VAD_MODEL_PATH": "transcribe.parakeet.vad_model_path",
+    "VIDEOCAPTIONER_PARAKEET_VAD_ENABLED": "transcribe.parakeet.vad_enabled",
+    "VIDEOCAPTIONER_PARAKEET_VAD_THRESHOLD": "transcribe.parakeet.vad_threshold",
+    "VIDEOCAPTIONER_PARAKEET_MAX_CHUNK_SECONDS": "transcribe.parakeet.max_chunk_seconds",
+    "VIDEOCAPTIONER_PARAKEET_REPORT_PATH": "transcribe.parakeet.report_path",
     "VIDEOCAPTIONER_PRODUCTION_MODE": "production.mode",
     "VIDEOCAPTIONER_AUDIO_MIX_PRESET": "dubbing.audio_mix_preset",
     # OpenAI standard (most tools recognize these)
@@ -88,6 +99,7 @@ DEFAULTS: Dict[str, Any] = {
     "transcribe": {
         "asr": "bijian",
         "language": "auto",
+        "parakeet": asdict(ParakeetConfig()),
         "faster_whisper": {
             "model": "large-v3",
             "device": "auto",

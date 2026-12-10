@@ -214,6 +214,24 @@ class Config(QConfig):
     # 提示词
     faster_whisper_prompt = ConfigItem("FasterWhisper", "Prompt", "")
 
+    # ------------------- Parakeet v3 配置 -------------------
+    parakeet_model_dir = ConfigItem("Parakeet", "ModelDir", "")
+    parakeet_device = OptionsConfigItem("Parakeet", "Device", "cuda", OptionsValidator(["cuda", "cpu"]))
+    parakeet_cuda_lib_dir = ConfigItem("Parakeet", "CudaLibDir", "")
+    parakeet_vad_enabled = ConfigItem("Parakeet", "VadEnabled", True, BoolValidator())
+    parakeet_vad_model_path = ConfigItem("Parakeet", "VadModelPath", "")
+    parakeet_vad_threshold = RangeConfigItem("Parakeet", "VadThreshold", 0.5, RangeValidator(0.01, 0.99))
+    parakeet_vad_negative_threshold = RangeConfigItem("Parakeet", "VadNegativeThreshold", 0.35, RangeValidator(0.01, 0.99))
+    parakeet_max_chunk_seconds = RangeConfigItem("Parakeet", "MaxChunkSeconds", 30, RangeValidator(1, 30))
+    parakeet_min_chunk_seconds = RangeConfigItem("Parakeet", "MinChunkSeconds", 5, RangeValidator(0.1, 30))
+    parakeet_search_window_seconds = RangeConfigItem("Parakeet", "SearchWindowSeconds", 5, RangeValidator(0, 30))
+    parakeet_min_silence_ms = RangeConfigItem("Parakeet", "MinSilenceMs", 300, RangeValidator(0, 3000))
+    parakeet_speech_padding_ms = RangeConfigItem("Parakeet", "SpeechPaddingMs", 100, RangeValidator(0, 1000))
+    parakeet_word_tail_ms = RangeConfigItem("Parakeet", "WordTailMs", 400, RangeValidator(1, 2000))
+    parakeet_cpu_threads = RangeConfigItem("Parakeet", "CpuThreads", 4, RangeValidator(1, 32))
+    parakeet_report_path = ConfigItem("Parakeet", "ReportPath", "")
+    parakeet_profile = ConfigItem("Parakeet", "Profile", False, BoolValidator())
+
     # ------------------- Whisper API 配置 -------------------
     whisper_api_base = ConfigItem("WhisperAPI", "WhisperApiBase", "")
     whisper_api_key = ConfigItem("WhisperAPI", "WhisperApiKey", "")

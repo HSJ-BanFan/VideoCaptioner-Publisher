@@ -110,6 +110,22 @@ def _add_audio_mix_options(parser) -> None:
     )
 
 
+def _add_parakeet_options(parser) -> None:
+    group = parser.add_argument_group("Parakeet v3 (optional local ONNX backend)")
+    group.add_argument("--parakeet-model-dir", metavar="DIR", help="Pinned community Parakeet v3 model directory")
+    group.add_argument("--parakeet-device", choices=["cuda", "cpu"], help="Explicit execution device; no silent fallback")
+    group.add_argument("--parakeet-cuda-lib-dir", metavar="DIR", help="Optional CUDA 12/cuDNN 9 DLL directory")
+    group.add_argument("--parakeet-vad", action=argparse.BooleanOptionalAction, default=None,
+                       help="Silero pause boundaries; retains all audio samples (default: enabled)")
+    group.add_argument("--parakeet-vad-model", metavar="FILE", help="Local Silero VAD ONNX model")
+    for option in ("vad-threshold", "vad-negative-threshold", "max-chunk-seconds", "min-chunk-seconds", "search-window-seconds"):
+        group.add_argument("--parakeet-" + option, type=float)
+    for option in ("min-silence-ms", "speech-padding-ms", "word-tail-ms", "cpu-threads"):
+        group.add_argument("--parakeet-" + option, type=int)
+    group.add_argument("--parakeet-report", metavar="FILE", help="Raw chunks/VAD/timing evidence JSON (default: beside output)")
+    group.add_argument("--parakeet-profile", action="store_true", default=None, help="Record actual ONNX execution profiles")
+
+
 def _build_transcribe_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "transcribe",
@@ -123,7 +139,7 @@ def _build_transcribe_parser(subparsers) -> None:
     asr = p.add_argument_group("ASR options")
     asr.add_argument(
         "--asr",
-        choices=["bijian", "jianying", "whisper-api", "whisper-cpp"],
+        choices=["bijian", "jianying", "whisper-api", "whisper-cpp", "parakeet-v3"],
         help="ASR engine (default: bijian). "
              "bijian/jianying: free, no setup, Chinese & English only. "
              "For other languages use whisper-api or whisper-cpp",
@@ -146,6 +162,7 @@ def _build_transcribe_parser(subparsers) -> None:
         p.add_argument(arg, help=argparse.SUPPRESS)
     p.add_argument("--fw-vad-threshold", type=float, help=argparse.SUPPRESS)
     p.add_argument("--fw-voice-extraction", action="store_true", help=argparse.SUPPRESS)
+    _add_parakeet_options(p)
 
     p.set_defaults(func=_run_transcribe)
 
@@ -401,10 +418,13 @@ def _build_process_parser(subparsers) -> None:
     pipe.add_argument("--dub", action="store_true", help="Generate dubbed audio/video after subtitle processing")
     pipe.add_argument("--dub-only", action="store_true", help="Output only the dubbed result, skipping subtitle burn/embedding")
 
-    pipe.add_argument("--asr", choices=["bijian", "jianying", "whisper-api", "whisper-cpp"],
+    pipe.add_argument("--source-review", metavar="FILE",
+                      help="Verified author-caption review JSON; otherwise use configured ASR")
+    pipe.add_argument("--asr", choices=["bijian", "jianying", "whisper-api", "whisper-cpp", "parakeet-v3"],
                       help="ASR engine (default: bijian)")
     pipe.add_argument("--language", metavar="CODE",
                       help="Source language as ISO 639-1 code, or 'auto' (default: auto)")
+    _add_parakeet_options(p)
     pipe.add_argument("--whisper-api-key", metavar="KEY", help="Whisper API key (for --asr whisper-api)")
     pipe.add_argument("--translator", choices=["llm", "bing", "google"],
                       help="Translation service (default: bing). bing and google are free")
@@ -498,7 +518,47 @@ def _build_download_parser(subparsers) -> None:
     p.add_argument("-f", "--format", metavar="FORMAT", help="yt-dlp format selector (default: bestvideo+bestaudio/best)")
     p.add_argument("--cookies-from-browser", metavar="BROWSER", help="Pass browser cookies to yt-dlp (e.g. firefox, chrome, edge)")
     p.add_argument("--proxy", metavar="URL", help="Proxy URL passed to yt-dlp, e.g. http://127.0.0.1:7897")
+    p.add_argument("--manual-subtitles", action="store_true",
+                   help="Download original-language manual candidates only; review required before production")
     p.set_defaults(func=_run_download)
+
+
+def _build_caption_source_parser(subparsers) -> None:
+    p = subparsers.add_parser("caption-source", help="Review/select production captions (author or ASR)")
+    actions = p.add_subparsers(dest="source_action", required=True)
+    review = actions.add_parser("review", help="Record a completed author-caption quality review")
+    review.add_argument("media")
+    review.add_argument("subtitle")
+    review.add_argument("--language", required=True)
+    review.add_argument("--authorship-evidence", required=True)
+    review.add_argument("--quality-evidence", required=True)
+    review.add_argument("-o", "--output")
+    select = actions.add_parser("select", help="Validate review; select author subtitle or ASR")
+    select.add_argument("media")
+    select.add_argument("--source-review")
+    select.add_argument("--language")
+    p.set_defaults(func=_run_caption_source)
+
+
+def _run_caption_source(args) -> int:
+    import json
+
+    from videocaptioner.core.caption_source import select_caption_source, write_author_review
+    if args.source_action == "review":
+        path = write_author_review(
+            Path(args.media), Path(args.subtitle), language=args.language,
+            authorship_evidence=args.authorship_evidence, quality_evidence=args.quality_evidence,
+            output=Path(args.output) if args.output else None,
+        )
+        print(json.dumps({"review": str(path)}, ensure_ascii=False))
+    else:
+        source = select_caption_source(Path(args.media),
+                                       Path(args.source_review) if args.source_review else None,
+                                       language=args.language)
+        print(json.dumps({"source_type": source.kind,
+                          "subtitle": str(source.subtitle) if source.subtitle else None,
+                          "reason": source.reason}, ensure_ascii=False))
+    return EXIT.SUCCESS
 
 
 def _build_config_parser(subparsers) -> None:
@@ -526,7 +586,7 @@ def _build_config_parser(subparsers) -> None:
     init_p.add_argument("--llm-api-key", metavar="KEY", help="LLM API key")
     init_p.add_argument("--llm-api-base", metavar="URL", help="LLM API base URL")
     init_p.add_argument("--llm-model", metavar="NAME", help="LLM model")
-    init_p.add_argument("--asr", choices=["bijian", "jianying", "whisper-api", "whisper-cpp"], help="Default ASR engine")
+    init_p.add_argument("--asr", choices=["bijian", "jianying", "whisper-api", "whisper-cpp", "parakeet-v3"], help="Default ASR engine")
     init_p.add_argument("--translator", choices=["llm", "bing", "google"], help="Default translation service")
     init_p.add_argument("--target-language", "--to", dest="target_language", metavar="CODE", help=argparse.SUPPRESS)
     init_p.add_argument("--no-optimize", action="store_true", help="Disable AI subtitle polish by default")
@@ -677,6 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_synthesize_parser(subparsers)
     _build_process_parser(subparsers)
     _build_download_parser(subparsers)
+    _build_caption_source_parser(subparsers)
     _build_publish_parser(subparsers)
     _build_config_parser(subparsers)
     _build_doctor_parser(subparsers)
@@ -719,6 +780,13 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     # Transcribe
     _set("transcribe.asr", getattr(args, "asr", None))
     _set("transcribe.language", getattr(args, "language", None))
+    for field in ("model_dir", "device", "cuda_lib_dir", "vad_threshold", "vad_negative_threshold",
+                  "max_chunk_seconds", "min_chunk_seconds", "search_window_seconds", "min_silence_ms",
+                  "speech_padding_ms", "word_tail_ms", "cpu_threads", "profile"):
+        _set("transcribe.parakeet." + field, getattr(args, "parakeet_" + field, None))
+    _set("transcribe.parakeet.vad_enabled", getattr(args, "parakeet_vad", None))
+    _set("transcribe.parakeet.vad_model_path", getattr(args, "parakeet_vad_model", None))
+    _set("transcribe.parakeet.report_path", getattr(args, "parakeet_report", None))
 
     # FasterWhisper
     _set("transcribe.faster_whisper.model", getattr(args, "fw_model", None))

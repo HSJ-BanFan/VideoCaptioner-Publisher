@@ -125,6 +125,7 @@ class TranscribeModelEnum(Enum):
     WHISPER_API = "Whisper [API] ✨"
     FASTER_WHISPER = "FasterWhisper ✨"
     WHISPER_CPP = "WhisperCpp"
+    PARAKEET_V3 = "Parakeet TDT v3 (ONNX)"
 
 
 class TranslatorServiceEnum(Enum):
@@ -483,6 +484,14 @@ def _get_all_languages_except_auto() -> list[TranscribeLanguageEnum]:
 
 
 ASR_LANGUAGE_CAPABILITIES: dict[TranscribeModelEnum, ASRLanguageCapability] = {
+    TranscribeModelEnum.PARAKEET_V3: ASRLanguageCapability(
+        supported_languages=[language for language in _get_all_languages_except_auto()
+                             if LANGUAGES.get(language.value) in {
+                                 "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et",
+                                 "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro",
+                                 "sk", "sl", "sv", "ru", "uk"}],
+        supports_auto=True,
+    ),
     TranscribeModelEnum.BIJIAN: ASRLanguageCapability(
         supported_languages=[
             TranscribeLanguageEnum.CHINESE,
@@ -552,6 +561,40 @@ class VideoInfo:
 
 
 @dataclass
+class ParakeetConfig:
+    """Shared CLI/GUI settings for the fixed community Parakeet TDT v3 release."""
+
+    model_dir: str = ""
+    device: str = "cuda"
+    cuda_lib_dir: str = ""
+    vad_enabled: bool = True
+    vad_model_path: str = ""
+    vad_threshold: float = 0.5
+    vad_negative_threshold: float = 0.35
+    max_chunk_seconds: float = 30
+    min_chunk_seconds: float = 5
+    search_window_seconds: float = 5
+    min_silence_ms: int = 300
+    speech_padding_ms: int = 100
+    word_tail_ms: int = 400
+    cpu_threads: int = 4
+    report_path: str = ""
+    profile: bool = False
+
+    def validate(self) -> None:
+        if self.device not in {"cuda", "cpu"}:
+            raise ValueError("Parakeet device must be explicit cuda or cpu")
+        if not 0 < self.vad_negative_threshold <= self.vad_threshold < 1:
+            raise ValueError("Parakeet VAD thresholds must satisfy 0 < negative <= threshold < 1")
+        if not 0 < self.min_chunk_seconds <= self.max_chunk_seconds <= 30:
+            raise ValueError("Parakeet chunk minimum/maximum must satisfy 0 < minimum <= maximum <= 30 seconds")
+        if self.search_window_seconds < 0 or self.min_silence_ms < 0 or self.speech_padding_ms < 0:
+            raise ValueError("Parakeet pause settings must be nonnegative")
+        if self.word_tail_ms < 1 or self.cpu_threads < 1:
+            raise ValueError("Parakeet word tail and CPU threads must be positive")
+
+
+@dataclass
 class TranscribeConfig:
     """转录配置类"""
 
@@ -577,6 +620,7 @@ class TranscribeConfig:
     faster_whisper_ff_mdx_kim2: bool = False
     faster_whisper_one_word: bool = True
     faster_whisper_prompt: Optional[str] = None
+    parakeet: ParakeetConfig = field(default_factory=ParakeetConfig)
 
     def _mask_key(self, key: Optional[str]) -> str:
         """Mask sensitive key for display"""
