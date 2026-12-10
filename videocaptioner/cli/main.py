@@ -16,6 +16,7 @@ Commands:
 """
 
 import argparse
+import importlib
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -939,6 +940,10 @@ def _run_publish(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     _configure_stdio()
+    if getattr(sys, "frozen", False):
+        # Initialize bundled tool paths before any CLI dependency checks.
+        importlib.import_module("videocaptioner.config")
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
