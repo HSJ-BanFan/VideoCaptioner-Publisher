@@ -52,6 +52,15 @@ def test_publish_help_and_parser_surface(capsys):
     assert args.limit == 4
 
 
+def test_followup_parser_and_offline_default(tmp_path: Path, capsys):
+    plan = tmp_path / "publish_plan.json"
+    plan.write_text(json.dumps({"title": "演示", "desc": "简介"}), encoding="utf-8")
+    assert main(["publish", "followup", str(tmp_path), "--once", "--budget-seconds", "20", "--json"]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "dry_run"
+    assert not (tmp_path / "publish_receipt.json").exists()
+
+
 def test_cli_init_validate_dry_run_status_end_to_end(tmp_path: Path, capsys):
     video = tmp_path / "dubbed_sample.mp4"
     video.write_bytes(b"synthetic-mp4-bytes")

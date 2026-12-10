@@ -48,6 +48,8 @@ Clipping triggers:
 
 ## Before you start
 
+B站成片投稿首选本项目的 `publish` 命令。发布、恢复不确定上传或置顶时间目录时，读 [投稿工作流](../docs/bilibili-publishing.md)，按 `init → validate → upload dry-run → authorized upload → reconcile → followup` 执行。`followup` 只做一次有时间预算的回读与已授权评论写入；保留回执，审核等待由下一次调用继续。技能安装副本不包含文档时，从 VideoCaptioner-Publisher 仓库读取该文档。
+
 **Always run `videocaptioner <command> --help` first** to check the latest options and defaults before executing a command. The examples below are common patterns, but --help is the source of truth.
 
 - Install: `pip install videocaptioner`

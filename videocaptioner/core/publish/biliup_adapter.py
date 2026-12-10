@@ -492,6 +492,10 @@ class BiliupCliPublisher:
         cleaned = _ANSI_RE.sub("", stdout).strip("\r\n")
         if not cleaned:
             return [], True
+        cleaned = "\n".join(line for line in cleaned.splitlines() if not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+INFO biliup_cli::uploader: user: [^\t]*", line))
+        if not cleaned:
+            return [], False
         try:
             parsed = json.loads(cleaned)
         except ValueError:
