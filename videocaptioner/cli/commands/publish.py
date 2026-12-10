@@ -75,7 +75,7 @@ def run(args: Namespace, config: dict[str, Any]) -> int:
                 "ok": False,
                 "command": "publish",
                 "status": "usage_error",
-                "error": "Missing publish subcommand. Choose one of: init, validate, upload, reconcile, status.",
+                "error": "Missing publish subcommand. Choose one of: init, validate, upload, reconcile, status, followup.",
                 "next_action": "Run 'videocaptioner publish --help' to see available actions.",
             }
         )
@@ -92,6 +92,16 @@ def run(args: Namespace, config: dict[str, Any]) -> int:
             return _run_reconcile(args, config)
         if action == "status":
             return _run_status(args)
+        if action == "followup":
+            from videocaptioner.core.publish.followup import followup_workspace
+
+            result = followup_workspace(
+                args.target, cookie_file=get(config, "publish.bilibili.cookie_file", "") or None,
+                exec_followup=bool(args.exec), confirm_public=bool(args.confirm_public),
+                budget_seconds=args.budget_seconds,
+            )
+            _emit_json(result)
+            return _exit_code_for_result(result)
     except FileNotFoundError as exc:
         _emit_json(
             {

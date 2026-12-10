@@ -656,6 +656,16 @@ def _build_publish_parser(subparsers) -> None:
     _add_common_options(st_p)
     st_p.add_argument("--json", action="store_true", help="Emit JSON on stdout (default for publish)")
 
+    follow_p = pub_sub.add_parser("followup", help="Verify public archive and an optional pinned directory in one bounded tick")
+    follow_p.add_argument("target", help="Publish plan or release workspace directory")
+    _add_common_options(follow_p)
+    follow_p.add_argument("--cookie-file", metavar="FILE", help="Original upload account reference")
+    follow_p.add_argument("--exec", action="store_true", help="Execute authorized followup; defaults to offline dry-run")
+    follow_p.add_argument("--confirm-public", action="store_true", help="Authorize public comment writes")
+    follow_p.add_argument("--once", action="store_true", help="One bounded tick (always the default)")
+    follow_p.add_argument("--budget-seconds", type=float, default=30, help="Total call budget, at most 60 seconds")
+    follow_p.add_argument("--json", action="store_true", help="Emit JSON (default)")
+
     p.set_defaults(func=_run_publish)
 
 
