@@ -122,8 +122,8 @@ yt-dlp --cookies-from-browser <browser> -F "VIDEO_URL"
 # Download with auto-detected cookies
 videocaptioner download "VIDEO_URL" --cookies-from-browser firefox
 
-# Write available subtitles (manual + auto-generated)
-yt-dlp --cookies-from-browser <browser> --write-subs --write-auto-subs --sub-langs "en-orig,en" --sub-format "vtt" --skip-download "VIDEO_URL"
+# Inspect subtitle tracks; apply the source-priority gate below before downloading
+yt-dlp --cookies-from-browser <browser> --list-subs --skip-download "VIDEO_URL"
 ```
 
 If YouTube returns `HTTP Error 403: Forbidden`, retry with a lower-resolution format:
@@ -164,14 +164,24 @@ Report duration, video stream, audio stream, and any obvious format issues.
 
 ### YouTube subtitle source priority
 
-Before processing subtitles, check which subtitle tracks are available and select the best source:
+1. 原语言作者提供且质量合格的人工字幕（VTT/SRT 均可，格式不决定质量）。核对字幕轨来源、语言、正文覆盖、与原声的一致性及时间轴；`subtitles` 中存在人工轨只说明它不是自动轨，不足以证明作者来源或质量合格。
+2. 没有合格作者字幕时，运行完整视频 ASR，使用项目已配置的引擎，再进入分段、优化、翻译、配音和合成流程。只有自动轨、人工字幕缺失／质量不合格或来源无法确认，均走此分支；ASR 因引擎、语言或服务不可用而失败时，报告实际阻塞。
 
-1. 原语言作者人工 VTT (author-uploaded, highest quality)
-2. 原语言作者人工 SRT
-3. 原语言 YouTube 自动 VTT (auto-generated, acceptable quality)
-4. 原语言 YouTube 自动 SRT
+**不使用 YouTube 自动字幕作为制作输入或兜底**。读取下载元数据时区分 `subtitles` 和 `automatic_captions`，不根据 `en`、`en-orig` 等文件名猜测来源；ASR 失败也不回退到自动轨。用户请求视频制作已包含这条 ASR 分支，不另行询问是否启用。
 
-If all tracks are missing (无字幕轨), 询问是否启用 ASR. There is no default ASR — the user must explicitly opt in.
+质量检查在新工作副本上进行，原始字幕保留用于溯源。确认是非正文的译者署名／联系方式不进入翻译、配音或硬字幕；真实口播中的姓名／邮箱仍是正文，不能按关键词一律删除。字幕超出真实视频时长时，先核对原因，不能通过截断课程正文、延长视频或提高配音倍率掩盖输入问题。
+
+在运行 manifest／制作台账记录最终来源（`author_subtitle` 或 `asr`）、原文件 hash、字幕轨／引擎和质量检查依据；不复用来源不合格的旧 processed.json 继续正式制作。只有来源选择和质量检查均通过，才进入下一阶段。
+
+CLI、GUI 与批量制作共用 `videocaptioner.core.caption_source` 门禁。下载的人工轨只是候选；完成作者来源和全文／原声质量核验后，对干净工作副本记录审核：
+
+```bash
+videocaptioner caption-source review input.mp4 clean_author.srt --language en --authorship-evidence "<来源核验依据>" --quality-evidence "<全文与原声质量核验依据>"
+videocaptioner caption-source select input.mp4
+videocaptioner process input.mp4 --mode voiceover-bilingual -o new_output/
+```
+
+审核默认写入媒体旁的 `<stem>.caption-source.json`，绑定视频与字幕 hash；可用 `process --source-review FILE` 指定其他审核记录。`caption-source review` 记录已完成的核验，不会自行证明作者身份；证据不得凭空填写。审核缺失、来源类型错误、文件变更或时间轴异常时，`process` 和 GUI 自动走配置好的 ASR；换用非默认音轨的 GUI 任务也重新转录。批量制作调用 `process`，不要按视频编号或字幕文件名直接选旧输入。单独的 `subtitle`／`dub` 是用户指定字幕的工具，不作为绕过制作来源门禁的批量入口。
 
 ### LLM config check before subtitle processing
 
@@ -204,12 +214,12 @@ export OPENAI_API_KEY="<key>"
 
 ### Phase 3: Create full-video subtitles before clipping
 
-For YouTube or any source with VTT captions, prefer the full VTT as the subtitle source. Do **not** cut raw YouTube VTT into chapter VTT files before subtitle processing; YouTube VTT often contains incremental cues and timing quirks that degrade downstream segmentation and translation.
+After the source-priority gate above, process the full accepted author subtitle or full-video ASR result before extracting chapters. Preserve full-video context through segmentation, optimization and translation; chapter extraction uses the processed master subtitle, not per-chapter raw input.
 
 Recommended high-quality order:
 
 ```text
-full VTT
+qualified full author subtitle / full-video ASR result
 → subtitle segmentation
 → LLM optimization
 → LLM translation
@@ -219,10 +229,10 @@ full VTT
 → subtitle synthesis
 ```
 
-Download full VTT captions first when available:
+For the author-subtitle branch, download only the verified original-language manual track (`<source-language>` is the selected track code):
 
 ```bash
-yt-dlp --cookies-from-browser <browser> --write-subs --write-auto-subs --sub-langs "en-orig,en" --sub-format "vtt" --skip-download "VIDEO_URL"
+yt-dlp --cookies-from-browser <browser> --write-subs --sub-langs "<source-language>" --sub-format "vtt" --skip-download "VIDEO_URL"
 ```
 
 Then run VideoCaptioner's high-quality subtitle pipeline on the full subtitle file:
@@ -239,13 +249,13 @@ python3 skills/scripts/derive_bilingual_tracks.py subtitles/bilingual.srt subtit
 
 The bilingual SRT is the source of truth: line 1 is target Chinese, line 2+ is optimized source. The same workflow applies when the input is SRT instead of VTT.
 
-If no usable VTT/SRT captions exist, transcribe the full video first:
+For the ASR branch selected above, transcribe the full video using the configured engine (omit `--asr` to retain that configuration):
 
 ```bash
-videocaptioner transcribe input.mp4 --asr bijian -o input.srt
+videocaptioner transcribe input.mp4 -o input.srt
 ```
 
-If the language is not supported by `bijian`/`jianying`, use a supported ASR engine shown by `videocaptioner transcribe --help`, such as `whisper-api` or `whisper-cpp`.
+Confirm that the configured engine supports the source language using `videocaptioner transcribe --help`; if it cannot run, report the blocker rather than substituting downloaded captions.
 
 ### Phase 4: Clipping analysis contract
 
@@ -605,3 +615,9 @@ BCP 47 codes: `zh-Hans` `zh-Hant` `en` `ja` `ko` `fr` `de` `es` `ru` `pt` `it` `
 - Run `videocaptioner style` to see all style presets
 - For clipper workflows, always confirm semantic clip boundaries with the user before exporting unless exact timestamps were provided
 - On macOS, `ffmpeg-full` is required for subtitle burning (`brew install ffmpeg-full`)
+
+## Local Parakeet v3
+
+Use the optional `parakeet` extra (`uv sync --extra parakeet`) and explicitly select `--asr parakeet-v3`; other ASR defaults remain unchanged. CLI transcribe/process and GUI share `TranscribeConfig.parakeet`. Configure a local supported community v3 model directory and official Silero ONNX file; see `docs/cli.md` for the pinned revision, CUDA 12/cuDNN 9 requirements, all settings and commands. Missing dependencies/model or incompatible CUDA must fail with an actionable error; never silently choose CPU or another engine.
+
+Silero VAD selects pause boundaries within a maximum of 30 seconds. It preserves all input samples including silence and low-volume audio; it does not filter to speech-only intervals. Keep the `.parakeet.json`, `.chunks/` raw tokens/starts, VAD probabilities and offsets. P3 v3 detects language automatically in this runtime and receives no prompt/context/hotwords. TDT word ends are derived and bounded, with raw values and adjustment reasons retained; timestamps are not proof of correct acoustic alignment. Fresh full production must still pass the author-caption/ASR source gate and keep bilingual display on the source clock.

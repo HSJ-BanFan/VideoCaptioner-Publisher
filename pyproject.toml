@@ -43,6 +43,11 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = []
+parakeet = [
+    "onnx-asr==0.12.0",
+    "onnxruntime-gpu==1.23.2; sys_platform != 'darwin'",
+    "onnxruntime==1.23.2; sys_platform == 'darwin'",
+]
 
 [project.urls]
 Homepage = "https://github.com/WEIFENG2333/VideoCaptioner"

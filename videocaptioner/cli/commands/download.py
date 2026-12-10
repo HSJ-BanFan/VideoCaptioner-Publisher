@@ -45,6 +45,8 @@ def run(args: Namespace, config: dict) -> int:
             "noplaylist": True,
             "quiet": quiet,
             "no_warnings": quiet,
+            "writeautomaticsub": False,
+            "writesubtitles": False,
         }
         if cookies_from_browser:
             ydl_opts["cookiesfrombrowser"] = (cookies_from_browser, None, None, None)
@@ -52,7 +54,20 @@ def run(args: Namespace, config: dict) -> int:
             ydl_opts["proxy"] = proxy
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:  # type: ignore[arg-type]
-            ydl.download([url])
+            if getattr(args, "manual_subtitles", False):
+                from videocaptioner.core.caption_source import manual_caption_options
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    raise ValueError("No download metadata returned")
+                ydl.params.update(manual_caption_options(info))  # type: ignore[arg-type]
+            try:
+                ydl.download([url])
+            except Exception as exc:
+                if not getattr(args, "manual_subtitles", False) or "Unable to download video subtitles" not in str(exc):
+                    raise
+                output.warn("Manual caption candidate unavailable; downloading media for ASR instead")
+                ydl.params.update({"writesubtitles": False, "writeautomaticsub": False})
+                ydl.download([url])
 
         if progress:
             progress.finish(f"Downloaded to {out_dir}/")

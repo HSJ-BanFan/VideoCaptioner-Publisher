@@ -22,17 +22,17 @@ def test_youtube_role_defaults_are_documented() -> None:
 
 def test_subtitle_source_priority_is_documented() -> None:
     content = read_skill()
+    priority = content.split("### YouTube subtitle source priority", 1)[1].split("### ", 1)[0]
 
-    expected_items = [
-        "1. 原语言作者人工 VTT",
-        "2. 原语言作者人工 SRT",
-        "3. 原语言 YouTube 自动 VTT",
-        "4. 原语言 YouTube 自动 SRT",
-        "无字幕轨",
-        "询问是否启用 ASR",
-    ]
-    for item in expected_items:
-        assert item in content
+    author_source = "1. 原语言作者提供且质量合格的人工字幕"
+    asr_source = "2. 没有合格作者字幕时，运行完整视频 ASR"
+    assert author_source in priority
+    assert asr_source in priority
+    assert priority.index(author_source) < priority.index(asr_source)
+    assert "不使用 YouTube 自动字幕作为制作输入或兜底" in priority
+    assert "--write-auto-subs" not in content
+    assert "There is no default ASR" not in content
+    assert "询问是否启用 ASR" not in content
 
 
 def test_role_boundary_keeps_subtitle_algorithms_inside_videocaptioner() -> None:

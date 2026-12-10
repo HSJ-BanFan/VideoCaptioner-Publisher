@@ -161,6 +161,17 @@ def validate_transcribe(config: dict) -> bool:
     """Validate config for transcribe command."""
     asr = get(config, "transcribe.asr", "faster-whisper")
 
+    if asr == "parakeet-v3":
+        from videocaptioner.core.asr.parakeet_v3 import validate_paths
+        from videocaptioner.core.entities import ParakeetConfig
+
+        try:
+            validate_paths(ParakeetConfig(**get(config, "transcribe.parakeet", {})))
+            return True
+        except (TypeError, ValueError) as exc:
+            output.error(str(exc))
+            return False
+
     if asr == "whisper-api":
         return validate_whisper_api(config)
     if asr == "faster-whisper":
@@ -251,9 +262,9 @@ def validate_dubbing(config: dict, *, needs_video: bool = False, rewrite: bool =
     return True
 
 
-def validate_process(config: dict, no_synthesize: bool = False) -> bool:
-    """Validate config for full process command."""
-    if not validate_transcribe(config):
+def validate_process(config: dict, no_synthesize: bool = False, *, needs_asr: bool = True) -> bool:
+    """Validate only the stages selected by the source gate."""
+    if needs_asr and not validate_transcribe(config):
         return False
     if not validate_subtitle(config):
         return False

@@ -2,7 +2,6 @@ import os
 import re
 from pathlib import Path
 
-import requests
 import yt_dlp
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -28,9 +27,7 @@ class VideoDownloadThread(QThread):
 
     def run(self):
         try:
-            video_file_path, subtitle_file_path, thumbnail_file_path, info_dict = (
-                self.download()
-            )
+            video_file_path, _, _, _ = self.download()
             self.finished.emit(video_file_path)
         except Exception as e:
             logger.exception("下载视频失败: %s", str(e))
@@ -128,7 +125,8 @@ class VideoDownloadThread(QThread):
             "quiet": True,  # 禁用日志输出
             "no_warnings": True,  # 禁用警告信息
             "noprogress": True,
-            "writeautomaticsub": need_subtitle,  # 下载自动生成的字幕
+            "writeautomaticsub": False,
+            "writesubtitles": False,  # Extract metadata first; only request manual candidates.
             "writethumbnail": need_thumbnail,  # 下载缩略图
             "thumbnail_format": "jpg",  # 指定缩略图的格式
         }
@@ -139,29 +137,20 @@ class VideoDownloadThread(QThread):
             logger.info(f"使用cookiefile: {cookiefile_path}")
             initial_ydl_opts["cookiefile"] = str(cookiefile_path)
 
-        with yt_dlp.YoutubeDL(initial_ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(initial_ydl_opts) as ydl:  # type: ignore[arg-type]
             # 提取视频信息（不下载）
-            info_dict = ydl.extract_info(self.url, download=False)
+            extracted_info = ydl.extract_info(self.url, download=False)
+            if not extracted_info:
+                raise ValueError("No download metadata returned")
+            info_dict = dict(extracted_info)
 
             # 设置动态下载文件夹为视频标题
-            video_title = self.sanitize_filename(info_dict.get("title", "MyVideo"))
+            video_title = self.sanitize_filename(str(info_dict.get("title") or "MyVideo"))
             video_work_dir = Path(self.work_dir) / self.sanitize_filename(video_title)
-            subtitle_language = info_dict.get("language", None)
-            if subtitle_language:
-                subtitle_language = subtitle_language.lower().split("-")[0]
-
-            try:
-                subtitle_download_link = None
-                automatic_captions = info_dict.get("automatic_captions")
-                if automatic_captions and subtitle_language:
-                    for lang_code in automatic_captions:
-                        if lang_code.startswith(subtitle_language):
-                            subtitle_download_link = automatic_captions[lang_code][-1][
-                                "url"
-                            ]
-                            break
-            except Exception:
-                subtitle_download_link = None
+            from videocaptioner.core.caption_source import manual_caption_options
+            caption_options = manual_caption_options(info_dict) if need_subtitle else {
+                "writesubtitles": False, "writeautomaticsub": False, "subtitleslangs": [],
+            }
 
             # 设置 yt-dlp 下载选项
             ydl_opts = {
@@ -172,41 +161,35 @@ class VideoDownloadThread(QThread):
                 },
             }
             # 更新 yt-dlp 的配置
-            ydl.params.update(ydl_opts)
+            ydl.params.update(ydl_opts)  # type: ignore[arg-type]
+            ydl.params.update(caption_options)  # type: ignore[arg-type]
+            # extract_info ran with subtitle download disabled; recompute its selection.
+            info_dict["requested_subtitles"] = ydl.process_subtitles(
+                str(info_dict.get("id") or ""), info_dict.get("subtitles") or {}, {},  # type: ignore[arg-type]
+            )
 
             # 使用 process_info 进行下载
-            ydl.process_info(info_dict)
+            try:
+                ydl.process_info(info_dict)  # type: ignore[arg-type]
+            except Exception as exc:
+                if not caption_options.get("writesubtitles") or "Unable to download video subtitles" not in str(exc):
+                    raise
+                logger.warning("人工字幕候选下载失败，仅下载视频后进入 ASR")
+                ydl.params.update({"writesubtitles": False, "writeautomaticsub": False})
+                info_dict["requested_subtitles"] = None
+                ydl.process_info(info_dict)  # type: ignore[arg-type]
 
             # 获取视频文件路径
-            video_file_path = Path(ydl.prepare_filename(info_dict))
+            video_file_path = Path(ydl.prepare_filename(info_dict))  # type: ignore[arg-type]
             if video_file_path.exists():
                 video_file_path = str(video_file_path)
             else:
                 video_file_path = None
 
-            # 获取字幕文件路径
-            subtitle_file_path = None
-            for file in video_work_dir.glob("**/【下载字幕】*"):
-                file_path = str(file)
-                if subtitle_language and subtitle_language not in file_path:
-                    logger.info(
-                        "字幕语言错误，重新下载字幕: %s", subtitle_download_link
-                    )
-                    os.remove(file_path)
-                    if subtitle_download_link:
-                        response = requests.get(subtitle_download_link)
-                        file_path = (
-                            video_work_dir
-                            / "subtitle"
-                            / f"【下载字幕】{subtitle_language}.vtt"
-                        )
-                        if res := response.text:
-                            with open(file_path, "w", encoding="utf-8") as f:
-                                f.write(res)
-                            subtitle_file_path = file_path
-                else:
-                    subtitle_file_path = file_path
-                break
+            # Never promote a downloaded candidate or stale file to production input.
+            from videocaptioner.core.caption_source import select_caption_source
+            source = select_caption_source(Path(video_file_path)) if video_file_path else None
+            subtitle_file_path = str(source.subtitle) if source and source.subtitle else None
 
             # 获取缩略图文件路径
             thumbnail_file_path = None

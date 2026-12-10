@@ -205,7 +205,9 @@ max_speed = 1.20
 
 ### `process` — 全流程处理
 
-一键完成：转录 → 断句 → 优化 → 翻译 → 合成。支持上述所有命令的参数。
+一键完成：来源选择（合格作者字幕，否则 ASR）→ 断句 → 优化 → 翻译 → 合成。YouTube 自动字幕不作为制作输入或兜底；ASR 失败如实返回，不复用目录里的旧下载字幕。
+
+作者字幕需先完成来源和全文／原声质量核验，在干净副本上运行 `caption-source review` 记录依据。审核绑定视频与字幕 hash，默认保存在视频旁的 `<stem>.caption-source.json`；缺失、失效或时轴异常时自动转录。GUI 转录入口也使用同一门禁。
 
 ```bash
 videocaptioner process <音视频文件> [选项]
@@ -215,6 +217,7 @@ videocaptioner process <音视频文件> [选项]
 
 | 选项 | 说明 |
 |------|------|
+| `--source-review FILE` | 指定作者字幕审核记录；省略则检查视频旁默认记录，否则 ASR |
 | `--no-synthesize` | 跳过视频合成（只输出字幕） |
 | `--dub` | 在转录/处理字幕后生成配音音轨或配音视频 |
 | `--dub-only` | 只输出配音结果，跳过字幕烧录/嵌入 |
@@ -247,7 +250,19 @@ videocaptioner process input.mp4 \
 videocaptioner download <URL> [-o 目录]
 ```
 
-支持 YouTube、B站等 yt-dlp 支持的平台。
+支持 YouTube、B站等 yt-dlp 支持的平台。默认仅下载媒体；`--manual-subtitles` 只下载原语言人工字幕候选，不下载自动轨。候选未经核验不会跳过 ASR。
+
+### `caption-source` — 字幕来源门禁
+
+```bash
+# 记录已完成的作者来源和质量核验，不是自动认证作者身份
+videocaptioner caption-source review video.mp4 clean_author.srt --language en \
+  --authorship-evidence "作者来源核验依据" --quality-evidence "全文与原声核验依据"
+# 检查当前文件与审核记录，返回 author_subtitle 或 asr
+videocaptioner caption-source select video.mp4
+```
+
+审核记录不会覆盖已有文件。确认非正文的译者附注应在新副本上排除，原文件保留；真实口播中的姓名／联系方式仍是正文。单独 `subtitle`／`dub` 接受用户指定字幕，不替代完整视频制作的来源门禁。
 
 ---
 
@@ -376,3 +391,42 @@ tts_workers = 5
 | 3 | 输入文件不存在 |
 | 4 | 依赖缺失（FFmpeg 等） |
 | 5 | 运行时错误（API 失败等） |
+
+## 本地 Parakeet v3 与停顿分块
+
+P3 是可选后端，不改变默认 ASR。安装 `uv sync --extra parakeet`，独立部署可用 `pip install 'videocaptioner[parakeet]'`。使用固定 community conversion `istupakov/parakeet-tdt-0.6b-v3-onnx` revision `8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce`；声明父模型为 NVIDIA Parakeet-TDT-0.6B-v3，转换使用的父 revision 未核实。adapter 核对模型文件 SHA256。
+
+Windows CUDA 路径固定 ONNX Runtime GPU 1.23.2、未量化 FP32（允许 TF32）与 CPU NumPy 预处理。需要兼容 CUDA 12/cuDNN 9 DLL；可通过 `cuda_lib_dir` 指向已有库，或由本环境已安装的 Torch 自动发现。此 extra 不安装系统驱动/CUDA Toolkit。依赖、模型或 CUDA 不可用时会报错，不自动回退 CPU；需要 CPU 时显式设 `device = "cpu"`。Silero 模型使用官方 `silero-vad` 包内 `data/silero_vad.onnx`，仅 CPU 运行。
+
+```toml
+[transcribe]
+asr = "parakeet-v3"
+language = "en"
+
+[transcribe.parakeet]
+model_dir = "models/parakeet-v3"
+device = "cuda"
+cuda_lib_dir = ""
+vad_enabled = true
+vad_model_path = "models/silero_vad.onnx"
+vad_threshold = 0.5
+vad_negative_threshold = 0.35
+max_chunk_seconds = 30
+min_chunk_seconds = 5
+search_window_seconds = 5
+min_silence_ms = 300
+speech_padding_ms = 100
+word_tail_ms = 400
+cpu_threads = 4
+report_path = ""
+profile = false
+```
+
+```bash
+uv run videocaptioner transcribe input.wav --asr parakeet-v3 --parakeet-model-dir models/parakeet-v3 --parakeet-vad-model models/silero_vad.onnx --word-timestamps -o raw.json
+uv run videocaptioner process input.mp4 --asr parakeet-v3 --config production.toml -o output/
+```
+
+`transcribe`、`process` 与 GUI 使用同一 adapter/config。P3 v3 当前 runtime 自动检测语言，`language=en` 不强制 TDT 解码语言。无 ASR prompt/context/hotwords。VAD 只选择最大块长附近的停顿边界，保留全部样本、低音量、首尾与静音；无可用停顿则记录硬切，块连续不重叠。原报告保留概率、区间、边界原因、raw TDT tokens/starts 与全局偏移，并在 `.chunks/` 保存每块。空报告路径时在输出旁生成 `.parakeet.json`；`--parakeet-profile` 记录实际执行算子。
+
+TDT 预测词起点，词尾为下一词/块边界与最后子词后 `word_tail_ms` 的保守上限，调整保留原值与原因，不是声学词尾准确率证明。`--word-timestamps` 提供下游词轴；普通转录提供块内段落。双语生产沿用来源门禁及源显示时轴，不采用自动 YouTube 字幕或失败后旧字幕兜底。

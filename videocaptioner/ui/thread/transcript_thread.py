@@ -5,7 +5,11 @@ from pathlib import Path
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from videocaptioner.core.asr import transcribe
-from videocaptioner.core.entities import TranscribeOutputFormatEnum, TranscribeTask
+from videocaptioner.core.entities import (
+    TranscribeModelEnum,
+    TranscribeOutputFormatEnum,
+    TranscribeTask,
+)
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_utils import video2audio
 
@@ -60,17 +64,19 @@ class TranscriptThread(QThread):
         if not (self.task.need_next_task and self.task.file_path):
             return False
 
-        subtitle_dir = Path(self.task.file_path).parent / "subtitle"
-        if not subtitle_dir.exists():
+        from videocaptioner.core.caption_source import select_caption_source
+        # A different selected audio track needs its own transcription/review.
+        if self.task.selected_audio_track_index != 0:
             return False
-
-        downloaded_subtitles = list(subtitle_dir.glob("【下载字幕】*"))
-        if not downloaded_subtitles:
+        source = select_caption_source(
+            Path(self.task.file_path), language=self.task.transcribe_config.transcribe_language,
+        )
+        if source.subtitle is None:
+            logger.info(source.reason)
             return False
-
-        subtitle_file = downloaded_subtitles[0]
+        subtitle_file = source.subtitle
         self.task.output_path = str(subtitle_file)
-        logger.info(f"字幕文件已下载，跳过转录。找到下载的字幕文件：{subtitle_file}")
+        logger.info(f"作者字幕来源与质量核验有效，跳过转录：{subtitle_file}")
         self.progress.emit(100, self.tr("字幕已下载"))
         self.finished.emit(self.task)
         return True
@@ -108,6 +114,9 @@ class TranscriptThread(QThread):
             logger.info("开始语音转录")
 
             # 进行转录
+            if (self.task.transcribe_config.transcribe_model == TranscribeModelEnum.PARAKEET_V3
+                    and not self.task.transcribe_config.parakeet.report_path):
+                self.task.transcribe_config.parakeet.report_path = str(Path(self.task.output_path).with_suffix(".parakeet.json"))
             asr_data = transcribe(
                 temp_audio_path,
                 self.task.transcribe_config,
