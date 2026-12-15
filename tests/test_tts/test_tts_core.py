@@ -15,6 +15,22 @@ from videocaptioner.core.tts import (
     TTSDataSeg,
     TTSStatus,
 )
+from videocaptioner.core.tts.siliconflow import VoiceCloneManager
+
+
+@pytest.mark.parametrize("cached", ["speech:cached", b"speech:cached", ("speech:cached", None)])
+def test_voice_clone_cache_returns_uri_strings(tmp_path, monkeypatch, cached):
+    audio = tmp_path / "voice.wav"
+    audio.write_bytes(b"offline-audio")
+    cache = Mock()
+    cache.get.return_value = cached
+    monkeypatch.setattr("videocaptioner.core.tts.siliconflow.get_tts_cache", lambda: cache)
+    post = Mock()
+    post.return_value.json.return_value = {"uri": "speech:uploaded"}
+    monkeypatch.setattr("videocaptioner.core.tts.siliconflow.requests.post", post)
+    result = VoiceCloneManager("offline-key", "https://example.invalid").upload_voice(str(audio), "Hello")
+    assert result == ("speech:cached" if isinstance(cached, str) else "speech:uploaded")
+    assert post.call_count == (0 if isinstance(cached, str) else 1)
 
 
 class TestTTSConfig:
