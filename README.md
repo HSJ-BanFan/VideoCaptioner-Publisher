@@ -1,10 +1,12 @@
 <div align="center">
   <img src="./docs/images/logo.png" alt="VideoCaptioner Logo" width="100">
-  <h1>VideoCaptioner</h1>
-  <p>基于大语言模型的视频字幕处理工具 — 语音识别、字幕优化、翻译、视频合成一站式处理</p>
+  <h1>VideoCaptioner-Publisher</h1>
+  <p>基于大语言模型的视频字幕、配音与投稿处理工具 — 语音识别、字幕优化、翻译、配音、视频合成与 B 站发布一站式处理</p>
 
   [在线文档](https://weifeng2333.github.io/VideoCaptioner/) · [CLI 使用](#cli-命令行) · [GUI 桌面版](#gui-桌面版) · [Claude Code Skill](#claude-code-skill)
 </div>
+
+> **衍生项目说明**：本仓库（`HSJ-BanFan/VideoCaptioner-Publisher`）基于 [WEIFENG2333/VideoCaptioner](https://github.com/WEIFENG2333/VideoCaptioner) 独立演进并继续遵循 **GPL-3.0** 协议开源。在上游能力基础上，持续扩展了本地 Parakeet v3 + Silero VAD 转录、字幕来源核验策略、上下文感知翻译、受控语速配音以及 B 站 CLI 投稿与回读置顶目录（`publish` / `followup`）等工作流。
 
 ## 安装
 
@@ -137,8 +139,8 @@ cp skills/SKILL.md ~/.claude/skills/videocaptioner/SKILL.md
 ## 开发
 
 ```bash
-git clone https://github.com/WEIFENG2333/VideoCaptioner.git
-cd VideoCaptioner
+git clone https://github.com/HSJ-BanFan/VideoCaptioner-Publisher.git
+cd VideoCaptioner-Publisher
 uv sync && uv run videocaptioner     # 运行 GUI
 uv run videocaptioner --help          # 运行 CLI
 uv run pyright                        # 类型检查
@@ -147,6 +149,4 @@ uv run pytest tests/test_cli/ -q      # 运行测试
 
 ## 许可证
 
-[GPL-3.0](LICENSE)
-
-[![Star History Chart](https://api.star-history.com/svg?repos=WEIFENG2333/VideoCaptioner&type=Date)](https://star-history.com/#WEIFENG2333/VideoCaptioner&Date)
+本项目基于 [WEIFENG2333/VideoCaptioner](https://github.com/WEIFENG2333/VideoCaptioner) 修改并独立维护，保留原版权声明并继续以 [GNU GPL-3.0](LICENSE) 协议发布。
