@@ -32,11 +32,16 @@ def find_cover_file(path: Path) -> Path | None:
 
 def preserve_sidecars(output_path: Path, metadata: Path | None, cover: Path | None) -> None:
     """Copy source sidecars to an output stem without overwriting existing assets."""
+    if cover is not None and find_cover_file(output_path) is not None:
+        cover = None
+    first_error: OSError | None = None
     for source, suffix in ((metadata, ".info.json"), (cover, cover.suffix if cover else "")):
         if source is None:
             continue
         destination = output_path.with_suffix(suffix)
-        if destination.resolve() != source.resolve() and not destination.exists():
+        try:
+            if destination.resolve() == source.resolve() or destination.exists():
+                continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             with source.open("rb") as original:
                 target = destination.open("xb")
@@ -44,5 +49,13 @@ def preserve_sidecars(output_path: Path, metadata: Path | None, cover: Path | No
                     with target:
                         shutil.copyfileobj(original, target)
                 except OSError:
-                    destination.unlink()
+                    try:
+                        destination.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     raise
+        except OSError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error

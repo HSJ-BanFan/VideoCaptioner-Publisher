@@ -13,6 +13,7 @@ from videocaptioner.cli.commands import subtitle as subtitle_cmd
 from videocaptioner.cli.config import build_config
 from videocaptioner.cli.main import build_parser, main
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
+from videocaptioner.core.sidecar import preserve_sidecars
 from videocaptioner.core.translate.glossary import VideoContextBundle
 
 
@@ -146,6 +147,84 @@ def test_process_sidecar_copy_is_optional_and_does_not_overwrite(tmp_path, monke
     else:
         assert not output_metadata.exists()
         assert "sidecars could not be preserved" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extension", [".png", ".webp"])
+def test_process_preserves_custom_cover_across_extensions(tmp_path, monkeypatch, capsys, extension):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".jpg").write_bytes(b"source-cover")
+    final = tmp_path / "final.mp4"
+    custom_cover = final.with_suffix(extension)
+    custom_cover.write_bytes(b"human-edited-cover")
+
+    def transcribe(args, config):
+        _make_word_srt(Path(args.output))
+        return EXIT.SUCCESS
+
+    def synthesize(args, config):
+        Path(args.output).write_bytes(b"captioned-video")
+        return EXIT.SUCCESS
+
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda *a, **kw: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", transcribe)
+    monkeypatch.setattr("videocaptioner.cli.commands.synthesize.run", synthesize)
+    args = Namespace(input=str(video), output=str(final), quiet=True, no_optimize=True,
+                     no_translate=True, no_split=True)
+    assert process_cmd.run(args, _make_llm_config()) == EXIT.SUCCESS
+    assert custom_cover.read_bytes() == b"human-edited-cover"
+    assert not final.with_suffix(".jpg").exists()
+    capsys.readouterr()
+    assert main(["publish", "init", str(final)]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_file = Path(result["plan_path"])
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert (plan_file.parent / plan["cover"]).resolve() == custom_cover
+
+
+@pytest.mark.parametrize("cleanup", ["normal", "missing", "denied"])
+@pytest.mark.parametrize("cover_fails", [False, True])
+def test_preserve_sidecars_attempts_cover_and_retains_first_error(tmp_path, monkeypatch, cleanup, cover_fails):
+    metadata = tmp_path / "source.info.json"
+    metadata.write_bytes(b"metadata")
+    cover = tmp_path / "source.jpg"
+    cover.write_bytes(b"cover")
+    final = tmp_path / "final.mp4"
+    metadata_error = OSError("Metadata copy failed")
+    cover_error = OSError("Cover copy failed")
+    attempted_sources = set()
+
+    def copy(original, target):
+        attempted_sources.add(Path(original.name))
+        if str(original.name).endswith(".info.json"):
+            target.write(b"partial metadata")
+            raise metadata_error
+        if cover_fails:
+            target.write(b"partial cover")
+            raise cover_error
+        target.write(original.read())
+
+    unlink = Path.unlink
+
+    def cleanup_file(path, missing_ok=False):
+        if path == final.with_suffix(".info.json"):
+            if cleanup == "denied":
+                raise OSError("Cleanup denied")
+            if cleanup == "missing":
+                unlink(path, missing_ok=True)
+        return unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr("videocaptioner.core.sidecar.shutil.copyfileobj", copy)
+    monkeypatch.setattr(Path, "unlink", cleanup_file)
+    with pytest.raises(OSError) as exc:
+        preserve_sidecars(final, metadata, cover)
+    assert exc.value is metadata_error
+    assert cover in attempted_sources
+    if cover_fails:
+        assert not final.with_suffix(".jpg").exists()
+    else:
+        assert final.with_suffix(".jpg").read_bytes() == b"cover"
+    assert final.with_suffix(".info.json").exists() is (cleanup == "denied")
 
 
 def test_process_missing_explicit_metadata_fails_before_transcription(tmp_path, monkeypatch):

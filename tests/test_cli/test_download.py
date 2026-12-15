@@ -59,6 +59,7 @@ def offline_ytdlp(monkeypatch):
         "uploader": "Example author", "channel": "Example channel",
         "channel_url": "https://example.invalid/@author", "upload_date": "20261215",
         "duration": 2.0, "description": "00:00 Introduction", "tags": ["AI", "Video"],
+        "license": "Creative Commons Attribution",
         "chapters": [{"start_time": 0, "end_time": 2, "title": "Introduction",
                       "http_headers": {"Cookie": "secret-chapter"}}],
         "http_headers": {"Cookie": "secret-cookie", "Authorization": "Bearer secret"},
@@ -103,7 +104,7 @@ def test_download_real_sidecars_are_private_free_and_exact_stem(monkeypatch, tmp
         assert "private" not in text
         saved = json.loads(text)
         for field in ("id", "title", "uploader", "channel", "channel_url", "webpage_url",
-                      "original_url", "upload_date", "duration", "description", "tags"):
+                      "original_url", "upload_date", "duration", "description", "tags", "license"):
             assert saved[field] == info[field]
         assert saved["chapters"] == [{"start_time": 0, "end_time": 2, "title": "Introduction"}]
         from videocaptioner.core.translate.glossary import load_metadata_file
@@ -126,7 +127,7 @@ def test_download_thumbnail_fetch_failure_keeps_video_and_metadata(monkeypatch, 
 @pytest.mark.parametrize("conversion_fails", [False, True])
 def test_download_real_thumbnail_converter_is_optional(monkeypatch, tmp_path, offline_ytdlp, conversion_fails):
     from PIL import Image
-    from yt_dlp.postprocessor import FFmpegThumbnailsConvertorPP
+    from yt_dlp.postprocessor.ffmpeg import FFmpegThumbnailsConvertorPP
     from yt_dlp.utils import PostProcessingError
 
     if not shutil.which("ffmpeg"):

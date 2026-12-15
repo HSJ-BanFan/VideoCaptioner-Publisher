@@ -10,7 +10,7 @@ from videocaptioner.cli import output
 
 _PUBLIC_METADATA_FIELDS = (
     "id", "title", "uploader", "channel", "channel_url", "webpage_url",
-    "original_url", "upload_date", "duration", "description",
+    "original_url", "upload_date", "duration", "description", "license",
 )
 
 
