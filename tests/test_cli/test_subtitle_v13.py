@@ -11,7 +11,152 @@ from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli.commands import process as process_cmd
 from videocaptioner.cli.commands import subtitle as subtitle_cmd
 from videocaptioner.cli.config import build_config
+from videocaptioner.cli.main import build_parser, main
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
+from videocaptioner.core.translate.glossary import VideoContextBundle
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("talk.v1.srt", "talk.v1.info.json"),
+    ("talk.v1_asr.srt", "talk.v1.info.json"),
+    ("talk.v1_processed.srt", "talk.v1.info.json"),
+    ("talk.v1.en-orig.vtt", "talk.v1.info.json"),
+    ("talk.v1.srt", None),
+])
+def test_subtitle_metadata_discovery_preserves_multi_dot_stems(tmp_path, name, expected):
+    (tmp_path / "talk.info.json").write_text("{}", encoding="utf-8")
+    if expected:
+        (tmp_path / expected).write_text("{}", encoding="utf-8")
+    found = subtitle_cmd._find_auto_metadata_file(tmp_path / name)
+    assert found == (tmp_path / expected if expected else None)
+
+
+def test_subtitle_metadata_discovery_prefers_exact_stem_and_ignores_directories(tmp_path):
+    (tmp_path / "talk.info.json").write_text("{}", encoding="utf-8")
+    exact = tmp_path / "talk_asr.info.json"
+    exact.write_text("{}", encoding="utf-8")
+    assert subtitle_cmd._find_auto_metadata_file(tmp_path / "talk_asr.srt") == exact
+    exact.unlink()
+    exact.mkdir()
+    assert subtitle_cmd._find_auto_metadata_file(tmp_path / "talk_asr.srt") == tmp_path / "talk.info.json"
+
+
+@pytest.mark.parametrize("output_kind", ["directory", "explicit_video", "subtitle", "default"])
+def test_process_sidecars_reach_subtitle_context_and_publish(tmp_path, monkeypatch, capsys, output_kind):
+    source_dir = tmp_path / "downloads"
+    source_dir.mkdir()
+    video = source_dir / "talk.v1.mp4"
+    video.write_bytes(b"offline-video")
+    metadata = video.with_suffix(".info.json")
+    metadata.write_text(json.dumps({"title": "Source title", "uploader": "Source author",
+                                   "webpage_url": "https://example.invalid/watch?v=1",
+                                   "description": "00:00 Introduction", "duration": 1}), encoding="utf-8")
+    video.with_suffix(".jpg").write_bytes(b"source-cover")
+    output_dir = tmp_path / "out.v2"
+    output_dir.mkdir()
+    argv = ["process", str(video), "--no-optimize", "--no-split", "--translator", "llm", "-q"]
+    expected = output_dir / "talk.v1_captioned.mp4"
+    if output_kind == "directory":
+        argv += ["-o", str(output_dir) + "/"]
+    elif output_kind == "explicit_video":
+        expected = output_dir / "renamed.mp4"
+        argv += ["-o", str(expected)]
+    elif output_kind == "subtitle":
+        expected = output_dir / "renamed.srt"
+        argv += ["--no-synthesize", "-o", str(expected)]
+    else:
+        expected = video.with_name("talk.v1_captioned.mp4")
+
+    def transcribe(args, config):
+        _make_word_srt(Path(args.output))
+        return EXIT.SUCCESS
+
+    def synthesize(args, config):
+        Path(args.output).write_bytes(b"captioned-video")
+        return EXIT.SUCCESS
+
+    scan = MagicMock(return_value=VideoContextBundle())
+    translator = MagicMock()
+    translator.translate_subtitle.return_value = _fake_translated_asr()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda *a, **kw: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", transcribe)
+    monkeypatch.setattr("videocaptioner.cli.commands.synthesize.run", synthesize)
+    monkeypatch.setattr("videocaptioner.core.translate.glossary.scan_video_context", scan)
+    monkeypatch.setattr("videocaptioner.core.translate.factory.TranslatorFactory.create_translator",
+                        MagicMock(return_value=translator))
+    assert process_cmd.run(build_parser().parse_args(argv), _make_llm_config()) == EXIT.SUCCESS
+    assert scan.call_args.kwargs["metadata"].title == "Source title"
+    assert scan.call_args.kwargs["metadata"].chapters == [(0, 1000, "Introduction")]
+    assert expected.is_file()
+    assert expected.with_suffix(".info.json").read_bytes() == metadata.read_bytes()
+    assert expected.with_suffix(".jpg").read_bytes() == b"source-cover"
+    assert video.read_bytes() == b"offline-video"
+    if output_kind != "subtitle":
+        capsys.readouterr()
+        assert main(["publish", "init", str(expected)]) == EXIT.SUCCESS
+        result = json.loads(capsys.readouterr().out)
+        plan_file = Path(result["plan_path"])
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        assert plan["title"] == "Source title"
+        assert plan["copyright"] == 2
+        assert (plan_file.parent / plan["cover"]).resolve() == expected.with_suffix(".jpg")
+
+
+@pytest.mark.parametrize("asset", ["metadata", "cover"])
+def test_process_rejects_overwriting_source_sidecars(tmp_path, monkeypatch, asset):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    protected = video.with_suffix(".info.json" if asset == "metadata" else ".jpg")
+    protected.write_bytes(b"{}" if asset == "metadata" else b"cover")
+    before = protected.read_bytes()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda *a, **kw: True)
+    args = Namespace(input=str(video), output=str(protected), no_synthesize=True, quiet=True)
+    assert process_cmd.run(args, _make_llm_config()) == EXIT.USAGE_ERROR
+    assert protected.read_bytes() == before
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_process_sidecar_copy_is_optional_and_does_not_overwrite(tmp_path, monkeypatch, capsys, existing):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text('{"title":"Source"}', encoding="utf-8")
+    output_file = tmp_path / "out" / "result.srt"
+    output_file.parent.mkdir()
+    output_metadata = output_file.with_suffix(".info.json")
+    if existing:
+        output_metadata.write_text('{"title":"Human edit"}', encoding="utf-8")
+
+    def transcribe(args, config):
+        _make_word_srt(Path(args.output))
+        return EXIT.SUCCESS
+
+    def fail_copy(original, target):
+        target.write(b"partial")
+        raise OSError("Offline disk full")
+
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda *a, **kw: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", transcribe)
+    monkeypatch.setattr("videocaptioner.core.sidecar.shutil.copyfileobj", fail_copy)
+    args = Namespace(input=str(video), output=str(output_file), quiet=True, no_synthesize=True,
+                     no_optimize=True, no_translate=True, no_split=True)
+    assert process_cmd.run(args, _make_llm_config()) == EXIT.SUCCESS
+    assert output_file.is_file()
+    if existing:
+        assert json.loads(output_metadata.read_text(encoding="utf-8"))["title"] == "Human edit"
+    else:
+        assert not output_metadata.exists()
+        assert "sidecars could not be preserved" in capsys.readouterr().err
+
+
+def test_process_missing_explicit_metadata_fails_before_transcription(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    transcribe = MagicMock()
+    monkeypatch.setattr("videocaptioner.cli.validators.validate_process", lambda *a, **kw: True)
+    monkeypatch.setattr("videocaptioner.cli.commands.transcribe.run", transcribe)
+    args = Namespace(input=str(video), quiet=True, no_synthesize=True, metadata_file=str(tmp_path / "missing.json"))
+    assert process_cmd.run(args, _make_llm_config()) == EXIT.FILE_NOT_FOUND
+    transcribe.assert_not_called()
 
 
 def _make_word_srt(path: Path) -> None:

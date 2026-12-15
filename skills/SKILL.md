@@ -113,6 +113,8 @@ Look for `subtitles` filter in output. If missing, tell the user to install an F
 
 ### Phase 2: Get source video
 
+`videocaptioner download` 默认保存视频同 stem 的公开 `.info.json` metadata 和封面。用 `--no-metadata` 或 `--no-thumbnail` 跳过。FFmpeg 可用时封面转为 JPEG，否则保留原格式；封面下载或转换失败仍保留视频。`process` 为最终输出保留同 stem 的 sidecar，`publish init` 自动匹配同 stem metadata 和封面，显式 `--metadata-file`、`--cover` 优先。目录截图和不相关的 `source.*` 不会被选中。
+
 For online video, use browser-cookie auto-detection by default. Supported browsers: firefox、chrome、edge. The `--cookies-from-browser` flag reuses the logged-in browser session to bypass age-gating and 403 errors.
 
 ```bash

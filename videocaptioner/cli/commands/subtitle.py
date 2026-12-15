@@ -8,6 +8,7 @@ from typing import Optional
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
+from videocaptioner.core.sidecar import find_metadata_file
 
 # BCP 47 → TargetLanguage.value (Chinese label) mapping for internal use
 _LANG_MAP = {
@@ -49,14 +50,7 @@ def _resolve_target_language(code: str):
 
 def _find_auto_metadata_file(input_path: Path) -> Optional[Path]:
     """Auto-detect yt-dlp .info.json next to the input subtitle/media file."""
-    candidate = input_path.with_suffix(".info.json")
-    if candidate.exists():
-        return candidate
-    if "." in input_path.stem:
-        base_candidate = input_path.parent / f"{Path(input_path.stem).stem}.info.json"
-        if base_candidate.exists():
-            return base_candidate
-    return None
+    return find_metadata_file(input_path, subtitle=True)
 
 
 def run(args: Namespace, config: dict) -> int:

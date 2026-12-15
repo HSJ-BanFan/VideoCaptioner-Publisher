@@ -2,6 +2,10 @@
 
 本项目负责译配、字幕和剪辑，也可直接接收其他工具生成的成片。复用已验证的投稿方式：可编辑计划 → 离线校验 → 预演 → 已授权上传 → 回执对账 → 公开状态和置顶目录回读。无需安装 yt2bili-proto。
 
+`download` 默认保存同名 `.info.json` 和封面；可用 `--no-metadata`、`--no-thumbnail` 跳过。metadata 只保存公开的标题、作者、来源、简介、章节和标签等字段，不保存请求 headers 或 cookies。封面在 FFmpeg 可用时转为 JPEG，否则保留原格式；封面获取或转换失败不阻断视频下载。
+
+`process` 将 metadata 传给字幕上下文，并为最终输出保存同 stem 的 metadata 和封面，包括另选输出目录或文件名的情况。已有 sidecar 不覆盖。`publish init` 自动匹配视频同 stem 的 `.info.json` 和 `.jpg/.jpeg/.png/.webp`，JPEG 优先；`--metadata-file`、`--cover` 可指定其他文件。目录中的截图或其他 stem 的 `source.*` 不参与自动发现。先检查自动生成的来源、版权类型和封面，再继续发布；显式 `--copyright`、标题、简介和标签仍优先。
+
 ```powershell
 videocaptioner publish init final.mp4 -o release --title '视频标题' --copyright 1 --desc '简介' --tags '开源,创作' --json
 videocaptioner publish validate release --json
