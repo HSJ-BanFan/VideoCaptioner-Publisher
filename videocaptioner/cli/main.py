@@ -511,7 +511,7 @@ def _build_download_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "download",
         help="Download online video (YouTube, Bilibili, etc.)",
-        description="Download video from YouTube, Bilibili, and other sites supported by yt-dlp.",
+        description="Download video with public metadata and a cover thumbnail from sites supported by yt-dlp.",
     )
     p.add_argument("url", help="Video URL")
     _add_common_options(p)
@@ -522,6 +522,8 @@ def _build_download_parser(subparsers) -> None:
     p.add_argument("--manual-subtitles", action="store_true",
                    help="Download original-language manual candidates only; review required before production")
     p.set_defaults(func=_run_download)
+    p.add_argument("--no-metadata", action="store_true", help="Skip the same-stem .info.json metadata sidecar")
+    p.add_argument("--no-thumbnail", action="store_true", help="Skip the cover thumbnail (JPEG with FFmpeg; raw image otherwise)")
 
 
 def _build_caption_source_parser(subparsers) -> None:
@@ -644,8 +646,8 @@ def _build_publish_parser(subparsers) -> None:
     _add_common_options(init_p)
     init_p.add_argument("-o", "--output", metavar="DIR", help="Release workspace directory")
     init_p.add_argument("--plan", metavar="FILE", help="Explicit output path for publish_plan.json")
-    init_p.add_argument("--metadata-file", metavar="FILE", help="Optional metadata JSON (e.g. yt-dlp .info.json)")
-    init_p.add_argument("--cover", metavar="FILE", help="Optional local cover image (.jpg, .png, .webp)")
+    init_p.add_argument("--metadata-file", metavar="FILE", help="Metadata JSON; defaults to the video's exact-stem .info.json")
+    init_p.add_argument("--cover", metavar="FILE", help="Cover image; defaults to the video's exact-stem .jpg/.jpeg/.png/.webp")
     init_p.add_argument("--title", metavar="TEXT", help="Override release title (max 80 chars)")
     init_p.add_argument("--desc", metavar="TEXT", help="Override release description (max 2000 chars)")
     init_p.add_argument("--source", metavar="URL", help="Source URL for reprints (copyright=2)")

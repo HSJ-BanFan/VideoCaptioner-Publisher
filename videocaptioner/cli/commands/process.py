@@ -7,6 +7,7 @@ from pathlib import Path
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
+from videocaptioner.core.sidecar import find_cover_file, find_metadata_file, preserve_sidecars
 
 
 def run(args: Namespace, config: dict) -> int:
@@ -80,17 +81,27 @@ def run(args: Namespace, config: dict) -> int:
         return EXIT.USAGE_ERROR
 
     out_arg = getattr(args, "output", None)
+    metadata_arg = getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "")
+    metadata_path = Path(metadata_arg) if metadata_arg else find_metadata_file(path)
+    cover_path = find_cover_file(path)
+    if metadata_path is not None and not metadata_path.is_file():
+        output.error(f"Metadata file not found: {metadata_path}")
+        return EXIT.FILE_NOT_FOUND
     protected_source_paths = {path.resolve()}
+    protected_source_paths.update(p.resolve() for p in (metadata_path, cover_path) if p is not None)
     if source.subtitle:
         protected_source_paths.add(source.subtitle.resolve())
         protected_source_paths.add(Path(source_review or path.with_suffix(".caption-source.json")).resolve())
-    if out_arg and source.subtitle and Path(out_arg).resolve() in protected_source_paths:
-        output.error("Output must not overwrite the reviewed author subtitle or source review")
+    if out_arg and Path(out_arg).resolve() in protected_source_paths:
+        output.error("Output must not overwrite the input, metadata, cover, reviewed subtitle or source review")
         return EXIT.USAGE_ERROR
     if out_arg:
         out_path = Path(out_arg)
         # If it looks like a file path (has extension), use its parent as dir
-        out_dir = out_path.parent if out_path.suffix else out_path
+        if out_path.is_dir() or out_arg.endswith(("/", "\\")):
+            out_dir = out_path
+        else:
+            out_dir = out_path.parent if out_path.suffix else out_path
     else:
         out_dir = path.parent
 
@@ -197,13 +208,7 @@ def run(args: Namespace, config: dict) -> int:
         if source.subtitle and Path(processed_path).resolve() in protected_source_paths:
             output.error("Processed output conflicts with reviewed source or review")
             return EXIT.USAGE_ERROR
-        resolved_metadata_file = str(
-            getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or ""
-        )
-        if not resolved_metadata_file:
-            candidate_info = path.with_suffix(".info.json")
-            if candidate_info.exists():
-                resolved_metadata_file = str(candidate_info)
+        resolved_metadata_file = str(metadata_path) if metadata_path else ""
 
         # Dubbing always needs intact natural sentences; post-WordBoundary splitting happens in dub.
         effective_display_split = False if do_dub else bool(
@@ -372,6 +377,12 @@ def run(args: Namespace, config: dict) -> int:
         if not quiet and not getattr(args, "dub_only", False):
             output.info(f"Step {current_step}/{total_steps}: Skipped (synthesis disabled)")
 
+    sidecar_output = Path(subtitle_path) if is_subtitle_only else Path(final_output_path)
+    try:
+        preserve_sidecars(sidecar_output, metadata_path, cover_path)
+    except OSError as exc:
+        output.warn(f"Pipeline output saved, but sidecars could not be preserved: {exc}")
+
     if not quiet:
         output.success("Pipeline complete!")
     return EXIT.SUCCESS
@@ -401,7 +412,7 @@ def _resolve_final_output_path(
 ) -> str:
     if output_arg:
         out_path = Path(output_arg)
-        if out_path.suffix:
+        if out_path.suffix and not out_path.is_dir() and not output_arg.endswith(("/", "\\")):
             return str(out_path)
     suffix = ".wav" if is_audio and do_dub else input_path.suffix
     if do_dub and no_synthesize:

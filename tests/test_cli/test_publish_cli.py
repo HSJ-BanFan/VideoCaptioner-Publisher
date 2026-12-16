@@ -13,6 +13,98 @@ from videocaptioner.cli.config import DEFAULTS, build_config, format_config
 from videocaptioner.cli.main import build_parser, main
 
 
+@pytest.mark.parametrize("extension", ["jpg", "jpeg", "png", "webp"])
+def test_publish_init_discovers_exact_stem_sidecars(tmp_path, capsys, extension):
+    video = tmp_path / "talk.v1.mp4"
+    video.write_bytes(b"offline-video")
+    video.with_suffix(".info.json").write_text(json.dumps({
+        "title": "Metadata title", "uploader": "Example author",
+        "webpage_url": "https://example.invalid/watch?v=123&si=tracking",
+        "description": "Original description", "tags": ["Original tag"],
+    }), encoding="utf-8")
+    cover = video.with_suffix(f".{extension}")
+    cover.write_bytes(b"offline-cover")
+    (tmp_path / "frame_135.852s.png").write_bytes(b"screenshot")
+    assert main(["publish", "init", str(video), "-o", str(tmp_path / "release")]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_file = Path(result["plan_path"])
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert plan["title"] == "Metadata title"
+    assert plan["source"] == "https://example.invalid/watch?v=123"
+    assert plan["copyright"] == 2
+    assert "Example author" in plan["desc"]
+    assert plan["tags"] == ["中文配音"]
+    assert (plan_file.parent / plan["cover"]).resolve() == cover
+
+
+def test_publish_init_explicit_overrides_win_over_sidecars(tmp_path, capsys):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text('{"title":"Auto","webpage_url":"https://example.invalid/auto"}', encoding="utf-8")
+    video.with_suffix(".jpg").write_bytes(b"auto-cover")
+    metadata = tmp_path / "override.json"
+    metadata.write_text('{"title":"Explicit metadata"}', encoding="utf-8")
+    cover = tmp_path / "override.png"
+    cover.write_bytes(b"explicit-cover")
+    assert main(["publish", "init", str(video), "--metadata-file", str(metadata),
+                 "--cover", str(cover), "--title", "My title", "--desc", "My description",
+                 "--tags", "AI,Video", "--copyright", "1"]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_file = Path(result["plan_path"])
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert plan["title"] == "My title"
+    assert plan["desc"] == "My description"
+    assert plan["tags"] == ["AI", "Video"]
+    assert plan["copyright"] == 1
+    assert plan["source"] == ""
+    assert (plan_file.parent / plan["cover"]).resolve() == cover
+
+
+def test_publish_init_explicit_original_copyright_is_preserved_with_auto_metadata(tmp_path, capsys):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text('{"webpage_url":"https://example.invalid/auto"}', encoding="utf-8")
+    assert main(["publish", "init", str(video), "--copyright", "1"]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["copyright"] == 1
+    assert plan["desc"] == ""
+    assert plan["cover"] is None
+
+
+def test_publish_init_ignores_unrelated_and_generic_source_assets(tmp_path, capsys):
+    video = tmp_path / "talk.v1.mp4"
+    video.write_bytes(b"video")
+    for name in ("frame_135.852s.png", "source.jpg", "talk.jpg", "other.webp"):
+        (tmp_path / name).write_bytes(b"unrelated")
+    (tmp_path / "source.info.json").write_text('{"title":"Unrelated"}', encoding="utf-8")
+    video.with_suffix(".info.json").mkdir()
+    assert main(["publish", "init", str(video)]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["title"] == "talk.v1"
+    assert plan["copyright"] == 1
+    assert plan["cover"] is None
+
+
+def test_publish_init_prefers_jpeg_and_preserves_edited_plan_with_broken_metadata(tmp_path, capsys):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".jpg").write_bytes(b"jpg")
+    video.with_suffix(".webp").write_bytes(b"webp")
+    assert main(["publish", "init", str(video)]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_file = Path(result["plan_path"])
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert plan["cover"].endswith("clip.jpg")
+    plan["title"] = "Human edit"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    video.with_suffix(".info.json").write_text("broken json", encoding="utf-8")
+    assert main(["publish", "init", str(video)]) == EXIT.SUCCESS
+    assert json.loads(capsys.readouterr().out)["preserved"] is True
+    assert json.loads(plan_file.read_text(encoding="utf-8")) == plan
+
+
 def test_publish_help_and_parser_surface(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--help"])

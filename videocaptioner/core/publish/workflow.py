@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from videocaptioner.core.sidecar import find_cover_file, find_metadata_file
+
 from .biliup_adapter import (
     BiliupCliPublisher,
     HumanVerificationRequiredError,
@@ -161,13 +163,6 @@ def init_publish_plan(
 
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
-    meta: dict[str, Any] = {}
-    if metadata_file is not None:
-        meta_path = Path(metadata_file).expanduser().resolve()
-        if not meta_path.is_file():
-            raise FileNotFoundError(f"Metadata file not found: {meta_path}")
-        meta = read_json_object(meta_path)
-
     if target_plan.exists() and not force:
         existing = read_json_object(target_plan)
         validation = validate_publish_plan(existing, workspace_dir=workspace_dir, check_files=True)
@@ -184,6 +179,14 @@ def init_publish_plan(
             "warnings": [item.__dict__ for item in validation.warnings],
             "next_action": "Review or edit publish_plan.json, then run 'videocaptioner publish validate'.",
         }
+
+    meta: dict[str, Any] = {}
+    meta_path = (Path(metadata_file).expanduser().resolve()
+                 if metadata_file is not None else find_metadata_file(video))
+    if meta_path is not None:
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Metadata file not found: {meta_path}")
+        meta = read_json_object(meta_path)
 
     meta_title = str(meta.get("title") or "").strip()
     resolved_title = (title or meta_title or video.stem).strip()[:80]
@@ -213,8 +216,10 @@ def init_publish_plan(
             seen_tags.add(tag.casefold())
             resolved_tags.append(tag)
     cover_ref: str | None = None
+    cover_path = find_cover_file(video) if cover is None else None
     if cover is not None and str(cover).strip():
         cover_path = Path(cover).expanduser().resolve()
+    if cover_path is not None:
         if not cover_path.is_file():
             raise FileNotFoundError(f"Cover image not found: {cover_path}")
         cover_ref = _portable_asset_ref(cover_path, workspace_dir)

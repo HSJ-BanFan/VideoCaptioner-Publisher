@@ -18,6 +18,13 @@ from videocaptioner.core.utils import cache
 cache.disable_cache()
 
 
+@pytest.fixture(autouse=True)
+def isolate_user_config(tmp_path, monkeypatch):
+    """Keep the user's production defaults and files outside every test."""
+    monkeypatch.setattr("videocaptioner.cli.config.CONFIG_DIR", tmp_path / "config")
+    monkeypatch.setattr("videocaptioner.cli.config.CONFIG_FILE", tmp_path / "config" / "config.toml")
+
+
 @pytest.fixture
 def mock_llm_client(monkeypatch):
     """Supply the offline service fixture referenced by split and Qt pipeline tests."""

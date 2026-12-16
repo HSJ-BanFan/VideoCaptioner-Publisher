@@ -7,6 +7,23 @@ from videocaptioner.cli.commands.process import _resolve_final_output_path
 from videocaptioner.cli.main import _build_cli_overrides, build_parser, main
 
 
+@pytest.mark.parametrize("flags", [[], ["--no-metadata"], ["--no-thumbnail"], ["--no-metadata", "--no-thumbnail"]])
+def test_download_sidecar_flags(flags):
+    args = build_parser().parse_args(["download", "https://example.invalid/video", *flags])
+    assert args.no_metadata is ("--no-metadata" in flags)
+    assert args.no_thumbnail is ("--no-thumbnail" in flags)
+
+
+def test_download_help_documents_sidecars(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["download", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--no-metadata" in help_text
+    assert "--no-thumbnail" in help_text
+    assert "FFmpeg" in help_text
+
+
 @pytest.mark.parametrize("command", ["subtitle", "process"])
 def test_pacing_switch_is_hidden_and_overrides_config(command, capsys):
     parser = build_parser()
