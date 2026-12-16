@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List
 
@@ -18,11 +19,29 @@ from videocaptioner.core.utils import cache
 cache.disable_cache()
 
 
+@pytest.fixture
+def case_sensitive_covers(monkeypatch):
+    """Require exact image names even when the host filesystem ignores case."""
+    is_file = Path.is_file
+
+    def exact_file(path):
+        if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            return is_file(path) and any(item.name == path.name for item in path.parent.iterdir())
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", exact_file)
+
+
 @pytest.fixture(autouse=True)
 def isolate_user_config(tmp_path, monkeypatch):
     """Keep the user's production defaults and files outside every test."""
+    from videocaptioner.cli.config import ENV_MAP
+
     monkeypatch.setattr("videocaptioner.cli.config.CONFIG_DIR", tmp_path / "config")
     monkeypatch.setattr("videocaptioner.cli.config.CONFIG_FILE", tmp_path / "config" / "config.toml")
+    # Unit tests run offline; service tests are integration-gated and fixtures set their own credentials.
+    for variable in ENV_MAP:
+        monkeypatch.delenv(variable, raising=False)
 
 
 @pytest.fixture

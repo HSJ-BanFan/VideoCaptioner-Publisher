@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from videocaptioner.core.sidecar import find_cover_file, find_metadata_file
+from videocaptioner.core.source_url import clean_public_url
 
 from .biliup_adapter import (
     BiliupCliPublisher,
@@ -35,7 +36,6 @@ from .validators import (
 PLAN_FILENAME = "publish_plan.json"
 RECEIPT_FILENAME = "publish_receipt.json"
 LOCK_FILENAME = ".publish.lock"
-_TRACKING_QUERY_KEYS = frozenset({"si", "t", "feature", "fbclid", "gclid"})
 
 
 def resolve_workspace(plan_or_dir: str | Path) -> tuple[Path, Path, Path, Path]:
@@ -65,25 +65,6 @@ def _portable_asset_ref(asset_path: Path, workspace_dir: Path) -> str:
     except ValueError:
         return str(resolved_asset)
     return Path(rel).as_posix()
-
-
-def _clean_source_url(url: str) -> str:
-    """Strip common tracking query parameters when scaffolding from yt-dlp metadata."""
-    url = url.strip()
-    if not url:
-        return ""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return url
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        return url
-    filtered = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=False)
-        if k.lower() not in _TRACKING_QUERY_KEYS and not k.lower().startswith("utm_")
-    ]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), ""))
 
 
 def _load_receipt_optional(receipt_path: Path) -> dict[str, Any] | None:
@@ -161,7 +142,12 @@ def init_publish_plan(
         workspace_dir = video.parent / f"{video.stem}.publish"
         target_plan = workspace_dir / PLAN_FILENAME
 
-    workspace_dir.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, Any] = {}
+    if metadata_file is not None and str(metadata_file).strip():
+        meta_path = Path(str(metadata_file).strip()).expanduser().resolve()
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Metadata file not found: {meta_path}")
+        meta = read_json_object(meta_path)
 
     if target_plan.exists() and not force:
         existing = read_json_object(target_plan)
@@ -180,18 +166,30 @@ def init_publish_plan(
             "next_action": "Review or edit publish_plan.json, then run 'videocaptioner publish validate'.",
         }
 
-    meta: dict[str, Any] = {}
-    meta_path = (Path(metadata_file).expanduser().resolve()
-                 if metadata_file is not None else find_metadata_file(video))
-    if meta_path is not None:
-        if not meta_path.is_file():
-            raise FileNotFoundError(f"Metadata file not found: {meta_path}")
-        meta = read_json_object(meta_path)
+    metadata_warnings: list[dict[str, str]] = []
+    if metadata_file is None:
+        meta_path = find_metadata_file(video)
+        if meta_path is not None:
+            try:
+                meta = read_json_object(meta_path)
+            except (OSError, json.JSONDecodeError, ValueError):
+                metadata_warnings.append({
+                    "code": "metadata_unreadable",
+                    "field": "metadata_file",
+                    "message": "Auto-discovered metadata could not be read; using video defaults.",
+                })
 
     meta_title = str(meta.get("title") or "").strip()
     resolved_title = (title or meta_title or video.stem).strip()[:80]
-    raw_source = source if source is not None else str(meta.get("webpage_url") or meta.get("original_url") or meta.get("url") or "")
-    resolved_source = source.strip() if source is not None else _clean_source_url(raw_source)
+    if source is not None:
+        resolved_source = source.strip()
+    elif copyright_type == 1:
+        resolved_source = ""
+    else:
+        resolved_source = clean_public_url(
+            str(meta.get("webpage_url") or meta.get("original_url") or meta.get("url") or ""),
+            strip_tracking=True,
+        )
 
     if copyright_type is None:
         resolved_copyright = 2 if resolved_source else 1
@@ -218,7 +216,7 @@ def init_publish_plan(
     cover_ref: str | None = None
     cover_path = find_cover_file(video) if cover is None else None
     if cover is not None and str(cover).strip():
-        cover_path = Path(cover).expanduser().resolve()
+        cover_path = Path(str(cover).strip()).expanduser().resolve()
     if cover_path is not None:
         if not cover_path.is_file():
             raise FileNotFoundError(f"Cover image not found: {cover_path}")
@@ -241,6 +239,7 @@ def init_publish_plan(
         "video_path": _portable_asset_ref(video, workspace_dir),
         "cover": cover_ref,
     }
+    workspace_dir.mkdir(parents=True, exist_ok=True)
     atomic_save_json(target_plan, plan)
     validation = validate_publish_plan(plan, workspace_dir=workspace_dir, check_files=True)
     return {
@@ -255,7 +254,7 @@ def init_publish_plan(
         "video_sha256": file_sha256(video),
         "plan_valid": validation.ok,
         "violations": [item.__dict__ for item in validation.violations],
-        "warnings": [item.__dict__ for item in validation.warnings],
+        "warnings": metadata_warnings + [item.__dict__ for item in validation.warnings],
         "next_action": (
             "Review publish_plan.json and run 'videocaptioner publish validate' followed by dry-run upload."
             if validation.ok

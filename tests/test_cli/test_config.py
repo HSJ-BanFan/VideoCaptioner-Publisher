@@ -1,7 +1,14 @@
 """Tests for CLI config system — TOML read/write, merging, type safety."""
 
+import json
+import os
+from argparse import Namespace
+
 import pytest
 
+from videocaptioner.cli import config as cli_config
+from videocaptioner.cli import exit_codes as EXIT
+from videocaptioner.cli.commands import config_cmd, doctor
 from videocaptioner.cli.config import (
     DEFAULTS,
     _deep_merge,
@@ -14,6 +21,7 @@ from videocaptioner.cli.config import (
     load_env_overrides,
     save_config_value,
 )
+from videocaptioner.cli.main import main
 
 
 def test_default_dubbing_uses_keyless_edge_tts():
@@ -245,3 +253,30 @@ class TestBuildConfig:
 
         config = build_config()
         assert config["translate"]["glossary_file"] == "/tmp/domain_terms.csv"
+
+
+def test_config_and_doctor_respect_isolated_config(tmp_path, capsys):
+    expected = tmp_path / "config" / "config.toml"
+    assert config_cmd.run(Namespace(config_action="path"), {}) == EXIT.SUCCESS
+    assert capsys.readouterr().out.strip() == str(expected)
+    assert main(["config", "path"]) == EXIT.SUCCESS
+    assert capsys.readouterr().out.strip() == str(expected)
+    doctor.run(Namespace(json=True), {})
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert next(check for check in checks if check["name"] == "config.file")["message"] == f"Config file does not exist: {expected}"
+    main(["doctor", "--json"])
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    config_check = next(check for check in checks if check["name"] == "config.file")
+    assert config_check["message"] == f"Config file does not exist: {expected}"
+
+
+
+def test_host_config_environment_is_cleared():
+    assert all(name not in os.environ for name in cli_config.ENV_MAP)
+    assert cli_config.build_config()["llm"]["api_key"] == ""
+
+
+
+def test_body_can_override_isolated_environment(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
+    assert cli_config.build_config()["llm"]["api_key"] == "offline-test-key"

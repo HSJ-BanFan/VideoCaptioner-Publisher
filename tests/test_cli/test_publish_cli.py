@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from videocaptioner.cli import exit_codes as EXIT
+from videocaptioner.cli.commands import download
 from videocaptioner.cli.config import DEFAULTS, build_config, format_config
 from videocaptioner.cli.main import build_parser, main
+from videocaptioner.core.publish import init_publish_plan, validate_publish_plan
 
 
 @pytest.mark.parametrize("extension", ["jpg", "jpeg", "png", "webp"])
@@ -68,6 +70,7 @@ def test_publish_init_explicit_original_copyright_is_preserved_with_auto_metadat
     result = json.loads(capsys.readouterr().out)
     plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
     assert plan["copyright"] == 1
+    assert plan["source"] == ""
     assert plan["desc"] == ""
     assert plan["cover"] is None
 
@@ -284,3 +287,169 @@ def test_config_masks_cookie_file_and_doctor_redacts_cookie_path(tmp_path: Path,
     names = {c["name"]: c for c in data["checks"]}
     assert "publish.biliup" in names
     assert names["publish.cookie_file"]["status"] == "ok"
+
+
+def test_public_url_query_words_are_preserved_in_download_and_publish(tmp_path):
+    public = "https://example.invalid/watch?v=public&author=public&design=public"
+    assert download._public_metadata({"original_url": public})["original_url"] == public
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text(json.dumps({"original_url": public}), encoding="utf-8")
+    result = init_publish_plan(video)
+    assert json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))["source"] == public
+
+
+
+@pytest.mark.parametrize("key", [
+    "token", "AUTH", "sig", "signature", "key", "api_key", "apikey", "secret",
+    "password", "passwd", "cookie", "access_token", "session", "voucher", "h",
+    "authorization", "csrf", "session_id", "credential", "client_secret", "%74oken",
+    "x-signature", "auth_code", "oauth_token",
+])
+def test_publish_source_removes_private_query_keys(tmp_path, key):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text(json.dumps({
+        "webpage_url": f"https://user:pass@example.invalid:8443/watch?v=public&{key}=private&si=track",
+    }), encoding="utf-8")
+    result = init_publish_plan(video)
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["source"] == "https://example.invalid:8443/watch?v=public"
+    assert "private" not in json.dumps(plan)
+    assert "user:pass" not in json.dumps(plan)
+
+
+
+@pytest.mark.parametrize("metadata_arg", ["", "   "])
+def test_publish_blank_metadata_disables_discovery(tmp_path, capsys, metadata_arg):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text('{"title":"Do not use"}', encoding="utf-8")
+    assert main(["publish", "init", str(video), "--metadata-file", metadata_arg]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["title"] == "clip"
+
+
+
+@pytest.mark.parametrize("content", ["broken json", "[]"])
+def test_publish_corrupt_auto_metadata_warns_without_blocking(tmp_path, capsys, content):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text(content, encoding="utf-8")
+    assert main(["publish", "init", str(video)]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    assert any(warning["code"] == "metadata_unreadable" for warning in result["warnings"])
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["title"] == "clip"
+    assert plan["source"] == ""
+
+
+
+@pytest.mark.parametrize("preserved", [False, True])
+@pytest.mark.parametrize("invalid", ["missing", "broken", "non_object"])
+def test_publish_explicit_metadata_is_strict_even_when_plan_exists(tmp_path, preserved, invalid):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    if preserved:
+        init_publish_plan(video)
+    metadata = tmp_path / "explicit.json"
+    if invalid != "missing":
+        metadata.write_text("broken" if invalid == "broken" else "[]", encoding="utf-8")
+    with pytest.raises(FileNotFoundError if invalid == "missing" else ValueError):
+        init_publish_plan(video, metadata_file=metadata)
+    if not preserved:
+        assert not (tmp_path / 'clip.publish').exists()
+
+
+
+def test_auto_metadata_read_error_warns_and_preserved_plan_avoids_read(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    metadata = video.with_suffix(".info.json")
+    metadata.write_text("{}", encoding="utf-8")
+    read_text = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == metadata:
+            raise OSError("Offline unreadable metadata")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unavailable)
+    result = init_publish_plan(video)
+    assert any(item["code"] == "metadata_unreadable" for item in result["warnings"])
+    plan = Path(result["plan_path"])
+    edited = json.loads(plan.read_text(encoding="utf-8"))
+    edited["title"] = "Human edit"
+    plan.write_text(json.dumps(edited), encoding="utf-8")
+    assert init_publish_plan(video)["preserved"] is True
+    assert json.loads(plan.read_text(encoding="utf-8")) == edited
+    with pytest.raises(OSError):
+        init_publish_plan(video, metadata_file=metadata)
+
+
+
+def test_publish_explicit_metadata_path_expands_home_and_fails_in_cli(tmp_path, monkeypatch, capsys):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text('{"title":"Explicit title"}', encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert main(["publish", "init", str(video), "--metadata-file", "  ~/metadata.json  "]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_path = Path(result["plan_path"])
+    assert json.loads(plan_path.read_text(encoding="utf-8"))["title"] == "Explicit title"
+    before = plan_path.read_bytes()
+    assert main(["publish", "init", str(video), "--metadata-file", str(tmp_path / "missing.json")]) == EXIT.FILE_NOT_FOUND
+    assert json.loads(capsys.readouterr().out)["status"] == "file_not_found"
+    assert plan_path.read_bytes() == before
+
+
+
+def test_original_copyright_keeps_explicit_source(tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".info.json").write_text('{"webpage_url":"https://example.invalid/auto"}', encoding="utf-8")
+    result = init_publish_plan(video, copyright_type=1, source="https://example.invalid/explicit")
+    assert json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))["source"] == "https://example.invalid/explicit"
+
+
+@pytest.mark.parametrize('source,invalid,tracking', [
+    ('https://[bad', True, False),
+    ('https://user:pass@example.com/watch', True, False),
+    ('https://example.com/v?t=10', False, True),
+])
+def test_explicit_source_preserved_for_validation(tmp_path, capsys, source, invalid, tracking):
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'video')
+    assert main(['publish', 'init', str(video), '--source', f'  {source}  ']) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan = json.loads(Path(result['plan_path']).read_text(encoding='utf-8'))
+    assert plan['source'] == source
+    assert plan['copyright'] == 2
+    validation = validate_publish_plan(plan, workspace_dir=Path(result['workspace']))
+    assert ('source_url' in {item.code for item in validation.violations}) is invalid
+    assert ('source_tracking' in {item.code for item in validation.warnings}) is tracking
+
+
+def test_explicit_cover_trims_whitespace(tmp_path):
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'video')
+    cover = video.with_suffix('.png')
+    cover.write_bytes(b'cover')
+    result = init_publish_plan(video, cover=f'  {cover}  ')
+    plan = json.loads(Path(result['plan_path']).read_text(encoding='utf-8'))
+    assert (Path(result['workspace']) / plan['cover']).resolve() == cover
+
+
+def test_publish_init_unlistable_cover_directory(tmp_path, monkeypatch):
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'video')
+
+    def denied(path):
+        raise PermissionError('Offline listing denied')
+
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    result = init_publish_plan(video)
+    assert Path(result['plan_path']).is_file()

@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from videocaptioner.core.sidecar import COVER_SUFFIXES as SIDECAR_COVER_SUFFIXES
+from videocaptioner.core.source_url import TRACKING_QUERY_KEYS
+
 MAX_COVER_BYTES = 5_000_000
 VIDEO_SUFFIXES = frozenset({".mp4", ".mkv", ".flv", ".mov", ".webm"})
-COVER_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+COVER_SUFFIXES = frozenset(SIDECAR_COVER_SUFFIXES)
 _ASSET_FIELDS = frozenset({"video_path", "video_paths", "cover"})
-_TRACKING_PARAMS = frozenset({"si", "t", "feature", "fbclid", "gclid"})
 
 _CREDENTIAL_KEY = re.compile(
     r"cookie|token|secret|password|authorization|api.?key|csrf|voucher",
@@ -232,7 +234,7 @@ def validate_publish_plan(
                     and not parsed.password
                 )
                 if valid_source and any(
-                    k.lower() in _TRACKING_PARAMS or k.lower().startswith("utm_")
+                    k.lower() in TRACKING_QUERY_KEYS or k.lower().startswith("utm_")
                     for k, _ in parse_qsl(parsed.query)
                 ):
                     result.add(

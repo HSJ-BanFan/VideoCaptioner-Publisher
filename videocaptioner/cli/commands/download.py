@@ -1,5 +1,6 @@
 """download command — download online video via yt-dlp."""
 
+import math
 import shutil
 from argparse import Namespace
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
+from videocaptioner.core.source_url import clean_public_url
 
 _PUBLIC_METADATA_FIELDS = (
     "id", "title", "uploader", "channel", "channel_url", "webpage_url",
@@ -14,27 +16,64 @@ _PUBLIC_METADATA_FIELDS = (
 )
 
 
-def _public_metadata(info: dict[str, Any], remove_private_keys: bool = False) -> dict[str, Any]:
+def _public_metadata(info: dict[str, Any] | None, remove_private_keys: bool = False) -> dict[str, Any] | None:
     """Serialize public context only; yt-dlp's clean_infojson retains HTTP headers."""
-    result = {key: info[key] for key in _PUBLIC_METADATA_FIELDS
-              if isinstance(info.get(key), (str, int, float, bool))}
+    if info is None:
+        return None
+    result: dict[str, Any] = {}
+    for key in _PUBLIC_METADATA_FIELDS:
+        value = info.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        if key.endswith("_url"):
+            if not isinstance(value, str):
+                continue
+            value = clean_public_url(value)
+            if not value:
+                continue
+        result[key] = value
     if isinstance(info.get("tags"), list):
         result["tags"] = [tag for tag in info["tags"] if isinstance(tag, str)]
     if isinstance(info.get("chapters"), list):
-        result["chapters"] = [
-            {key: chapter[key] for key in ("title", "start_time", "end_time")
-             if isinstance(chapter.get(key), (str, int, float))}
-            for chapter in info["chapters"] if isinstance(chapter, dict)
-        ]
+        chapters = []
+        for chapter in info["chapters"]:
+            if not isinstance(chapter, dict):
+                continue
+            public_chapter: dict[str, Any] = {}
+            if isinstance(chapter.get("title"), str):
+                public_chapter["title"] = chapter["title"]
+            for key in ("start_time", "end_time"):
+                value = chapter.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if not isinstance(value, float) or math.isfinite(value):
+                        public_chapter[key] = value
+            chapters.append(public_chapter)
+        result["chapters"] = chapters
     return result
 
 
 def _add_thumbnail_converter(ydl: Any) -> None:
     from yt_dlp.postprocessor.ffmpeg import FFmpegThumbnailsConvertorPP
-    from yt_dlp.utils import PostProcessingError
+    from yt_dlp.utils import PostProcessingError, replace_extension
 
     converter = FFmpegThumbnailsConvertorPP(ydl, format="jpg")
     convert = converter.run
+    convert_thumbnail = converter.convert_thumbnail
+
+    def convert_thumbnail_safely(thumbnail_filename: str, target_ext: str):
+        target = Path(replace_extension(thumbnail_filename, target_ext))
+        existed = target.exists()
+        try:
+            return convert_thumbnail(thumbnail_filename, target_ext)
+        except (PostProcessingError, OSError):
+            if not existed:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     def convert_optional(info: dict[str, Any]):
         try:
@@ -43,6 +82,7 @@ def _add_thumbnail_converter(ydl: Any) -> None:
             output.warn(f"Thumbnail conversion failed; keeping the raw cover: {exc}")
             return [], info
 
+    converter.convert_thumbnail = convert_thumbnail_safely
     converter.run = convert_optional
     ydl.add_post_processor(converter, when="before_dl")
 

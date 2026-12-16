@@ -8,8 +8,9 @@ from argparse import Namespace
 from dataclasses import asdict, dataclass
 from datetime import date
 
+from videocaptioner.cli import config as cli_config
 from videocaptioner.cli import exit_codes as EXIT
-from videocaptioner.cli.config import CONFIG_FILE, DEFAULTS, get
+from videocaptioner.cli.config import DEFAULTS, get
 from videocaptioner.core.dubbing.presets import (
     get_dubbing_preset,
     normalize_dubbing_voice,
@@ -109,12 +110,12 @@ def _command_version(name: str) -> str:
 
 
 def _check_config_file() -> Check:
-    if CONFIG_FILE.exists():
-        return Check("config.file", "ok", str(CONFIG_FILE))
+    if cli_config.CONFIG_FILE.exists():
+        return Check("config.file", "ok", str(cli_config.CONFIG_FILE))
     return Check(
         "config.file",
         "warn",
-        f"Config file does not exist: {CONFIG_FILE}",
+        f"Config file does not exist: {cli_config.CONFIG_FILE}",
         "Run 'videocaptioner config init' or set values with environment variables",
     )
 

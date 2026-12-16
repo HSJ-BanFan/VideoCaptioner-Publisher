@@ -6,10 +6,10 @@ import sys
 from argparse import Namespace
 from copy import deepcopy
 
+from videocaptioner.cli import config as cli_config
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import (
-    CONFIG_FILE,
     DEFAULTS,
     _set_nested,
     _write_toml,
@@ -47,8 +47,8 @@ def _show(config: dict) -> int:
 
 
 def _path() -> int:
-    print(CONFIG_FILE)
-    exists = CONFIG_FILE.exists()
+    print(cli_config.CONFIG_FILE)
+    exists = cli_config.CONFIG_FILE.exists()
     if not exists:
         output.hint("File does not exist yet. Run 'videocaptioner config init' to create it.")
     return EXIT.SUCCESS
@@ -107,8 +107,8 @@ def _interactive_init(args: Namespace, config_data: dict) -> int:
     """Interactive configuration setup."""
     ensure_config_dir()
 
-    if CONFIG_FILE.exists() and not getattr(args, "force", False):
-        output.warn(f"Config file already exists: {CONFIG_FILE}")
+    if cli_config.CONFIG_FILE.exists() and not getattr(args, "force", False):
+        output.warn(f"Config file already exists: {cli_config.CONFIG_FILE}")
         output.hint("Use 'videocaptioner config init --force' to overwrite it.")
         output.hint("Use 'videocaptioner config edit' to modify the existing file.")
         return EXIT.USAGE_ERROR
@@ -260,31 +260,31 @@ def _user_facing_config(config_data: dict) -> dict:
 
 def _write_onboarding_config(template: str, *, force: bool) -> int:
     ensure_config_dir()
-    if CONFIG_FILE.exists() and not force:
-        output.warn(f"Config file already exists: {CONFIG_FILE}")
+    if cli_config.CONFIG_FILE.exists() and not force:
+        output.warn(f"Config file already exists: {cli_config.CONFIG_FILE}")
         output.hint("Use --force to overwrite, or 'videocaptioner config edit' to modify it.")
         return EXIT.USAGE_ERROR
-    CONFIG_FILE.write_text(template, encoding="utf-8")
+    cli_config.CONFIG_FILE.write_text(template, encoding="utf-8")
     try:
-        os.chmod(CONFIG_FILE, 0o600)
+        os.chmod(cli_config.CONFIG_FILE, 0o600)
     except OSError:
         pass
     # Validate parseability before reporting success.
-    load_config_file(CONFIG_FILE)
-    output.success(f"Configuration saved to {CONFIG_FILE}")
+    load_config_file(cli_config.CONFIG_FILE)
+    output.success(f"Configuration saved to {cli_config.CONFIG_FILE}")
     output.hint("Run 'videocaptioner doctor' to check dependencies and missing keys.")
     return EXIT.SUCCESS
 
 
 def _edit() -> int:
     """Open config file in $EDITOR."""
-    if not CONFIG_FILE.exists():
+    if not cli_config.CONFIG_FILE.exists():
         ensure_config_dir()
         # Create with defaults
         from videocaptioner.cli.config import _write_toml
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        with open(cli_config.CONFIG_FILE, "w", encoding="utf-8") as f:
             _write_toml(f, DEFAULTS)
-        output.info(f"Created default config at {CONFIG_FILE}")
+        output.info(f"Created default config at {cli_config.CONFIG_FILE}")
 
     editor = os.environ.get("EDITOR", os.environ.get("VISUAL", ""))
     if not editor:
@@ -295,5 +295,5 @@ def _edit() -> int:
         else:
             editor = "vi"
 
-    subprocess.run([editor, str(CONFIG_FILE)])
+    subprocess.run([editor, str(cli_config.CONFIG_FILE)])
     return EXIT.SUCCESS

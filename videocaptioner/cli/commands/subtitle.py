@@ -115,7 +115,9 @@ def run(args: Namespace, config: dict) -> int:
         auto_glossary = False
 
     glossary_file = str(getattr(args, "glossary", None) or get(config, "translate.glossary_file", "") or "")
-    metadata_file = str(getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or "")
+    metadata_file = str(getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "") or "").strip()
+    if metadata_file:
+        metadata_file = str(Path(metadata_file).expanduser())
     context_file = str(getattr(args, "context_file", None) or get(config, "translate.context_file", "") or "")
 
     arg_chapter_minutes = getattr(args, "chapter_minutes", None)
