@@ -8,12 +8,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from videocaptioner.cli import exit_codes as EXIT
+from videocaptioner.cli.commands import process
 from videocaptioner.cli.commands import process as process_cmd
 from videocaptioner.cli.commands import subtitle as subtitle_cmd
 from videocaptioner.cli.config import build_config
 from videocaptioner.cli.main import build_parser, main
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
-from videocaptioner.core.sidecar import preserve_sidecars
+from videocaptioner.core.sidecar import find_cover_file, preserve_sidecars
 from videocaptioner.core.translate.glossary import VideoContextBundle
 
 
@@ -1238,3 +1239,196 @@ def test_process_subtitle_only_rejects_invalid_output_extension(tmp_path, monkey
     )
     assert process_cmd.run(args, build_config()) == EXIT.USAGE_ERROR
     mock_transcribe.assert_not_called()
+
+
+@pytest.mark.parametrize("filename,processing,format_name,fallback", [
+    ("clip.json", False, "json", 'clip_source.json'),
+    ("clip_processed.json", True, "json", 'clip_localized.json'),
+])
+def test_asr_derived_outputs_protect_explicit_metadata(offline_process, filename, processing, format_name, fallback):
+    video, calls = offline_process
+    metadata = video.parent / filename
+    metadata.write_text('{"title":"Protected metadata"}', encoding="utf-8")
+    before = metadata.read_bytes()
+    args = Namespace(input=str(video), quiet=True, no_optimize=not processing, no_translate=True,
+                     no_synthesize=True,
+                     metadata_file=str(metadata))
+    result = process.run(args, {"subtitle": {"optimize": processing}, "output": {"format": format_name}})
+    assert result == EXIT.SUCCESS
+    assert metadata.read_bytes() == before
+    assert Path(calls[-1].output).name == fallback
+    assert (video.parent / fallback).is_file()
+
+
+@pytest.mark.parametrize('filename', ['clip.caption-selection.json', 'clip_captioned.mp4'])
+def test_asr_unavoidable_output_collision_is_rejected(offline_process, filename):
+    video, calls = offline_process
+    metadata = video.parent / filename
+    metadata.write_text('{}', encoding='utf-8')
+    args = Namespace(input=str(video), quiet=True, no_optimize=True, no_translate=True,
+                     no_synthesize=filename != 'clip_captioned.mp4', metadata_file=str(metadata))
+    assert process.run(args, {}) == EXIT.USAGE_ERROR
+    assert metadata.read_bytes() == b'{}'
+    assert calls == []
+
+
+@pytest.mark.parametrize('filename,stage', [
+    ('clip_processed.context.json', 'subtitle'),
+    ('clip_dubbed.wav', 'dub'), ('clip_dubbed.mp4', 'dub'),
+    ('clip_dubbed.dubbing.json', 'dub'),
+    ('clip_dub_synced.srt', 'dub'), ('clip_dub_synced.json', 'dub'),
+])
+@pytest.mark.parametrize('asset', ['metadata', 'reviewed_subtitle'])
+def test_process_protects_stage_outputs_before_transcribing(offline_process, monkeypatch, filename, stage, asset):
+    from videocaptioner.core.caption_source import CaptionSource
+
+    video, calls = offline_process
+    protected = video.parent / filename
+    protected.write_text('{}', encoding='utf-8')
+    if asset == 'reviewed_subtitle':
+        monkeypatch.setattr('videocaptioner.core.caption_source.select_caption_source',
+                            lambda *a, **kw: CaptionSource('author', protected))
+    args = Namespace(input=str(video), quiet=True, no_optimize=stage != 'subtitle',
+                     no_translate=True, no_synthesize=False, dub=stage == 'dub',
+                     metadata_file=str(protected) if asset == 'metadata' else None)
+    assert process.run(args, {}) == EXIT.USAGE_ERROR
+    assert protected.read_bytes() == b'{}'
+    assert calls == []
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_process_clears_whitespace_metadata_for_real_subtitle(tmp_path, monkeypatch, mock_llm_client, explicit):
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'video')
+    real_subtitle = subtitle_cmd.run
+    captured = {}
+
+    def transcribe(args, config):
+        Path(args.output).write_text('1\n00:00:00,000 --> 00:00:01,000\nHello.\n', encoding='utf-8')
+        return EXIT.SUCCESS
+
+    def run_subtitle(args, config):
+        captured.update(config['translate'])
+        return real_subtitle(args, config)
+
+    monkeypatch.setattr(subtitle_cmd, 'run', run_subtitle)
+    monkeypatch.setattr('videocaptioner.cli.commands.transcribe.run', transcribe)
+    monkeypatch.setattr('videocaptioner.cli.validators.validate_process', lambda *a, **kw: True)
+    args = Namespace(input=str(video), quiet=True, no_translate=True, no_synthesize=True,
+                     metadata_file='   ' if explicit else None)
+    config = {'translate': {'metadata_file': '   '}, 'subtitle': {'split': False},
+              'llm': {'api_key': 'offline-test-key', 'base_url': 'http://offline.invalid/v1', 'model': 'offline-model'}}
+    assert process.run(args, config) == EXIT.SUCCESS
+    assert captured['metadata_file'] == ''
+    assert config['translate']['metadata_file'] == '   '
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('value', ['   ', '  ~/metadata.json  '])
+def test_real_subtitle_normalizes_metadata_paths(tmp_path, monkeypatch, mock_llm_client, explicit, value):
+    source = tmp_path / 'clip.srt'
+    source.write_text('1\n00:00:00,000 --> 00:00:01,000\nHello.\n', encoding='utf-8')
+    (tmp_path / 'metadata.json').write_text('{"title":"Source"}', encoding='utf-8')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    args = _make_subtitle_args(source, tmp_path / 'output.srt', no_translate=True,
+                               metadata_file=value if explicit else None)
+    config = {'subtitle': {'split': False}, 'translate': {'metadata_file': '' if explicit else value},
+              'llm': {'api_key': 'offline-test-key', 'base_url': 'http://offline.invalid/v1', 'model': 'offline-model'}}
+    assert subtitle_cmd.run(args, config) == EXIT.SUCCESS
+    assert (tmp_path / 'output.srt').is_file()
+
+
+def test_process_unlistable_directory_preserves_metadata(offline_process, monkeypatch):
+    video, _ = offline_process
+    metadata = video.with_suffix('.info.json')
+    metadata.write_text('{}', encoding='utf-8')
+
+    def denied(path):
+        raise PermissionError('Offline listing denied')
+
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    final = video.parent / 'output.srt'
+    args = Namespace(input=str(video), output=str(final), quiet=True, no_optimize=True,
+                     no_translate=True, no_synthesize=True)
+    assert process.run(args, {}) == EXIT.SUCCESS
+    assert final.with_suffix('.info.json').read_bytes() == metadata.read_bytes()
+
+
+
+@pytest.mark.parametrize("subtitle_only", [False, True])
+@pytest.mark.parametrize("asset", ["metadata", "cover"])
+def test_resolved_output_paths_protect_all_assets(offline_process, monkeypatch, subtitle_only, asset):
+    video, calls = offline_process
+    protected = video.with_suffix(".json" if asset == "metadata" else ".PNG")
+    protected.write_bytes(b"protected")
+    if subtitle_only:
+        monkeypatch.setattr(process, "_resolve_explicit_subtitle_output", lambda out: protected)
+    else:
+        monkeypatch.setattr(process, "_resolve_final_output_path", lambda *a: str(protected))
+    args = Namespace(input=str(video), output=str(video.parent / "safe.srt"), quiet=True,
+                     no_optimize=True, no_translate=True, no_synthesize=subtitle_only,
+                     metadata_file=str(protected) if asset == "metadata" else None)
+    assert process.run(args, {}) == EXIT.USAGE_ERROR
+    assert protected.read_bytes() == b"protected"
+    assert not calls
+
+
+
+def test_process_metadata_expands_home_and_trims_whitespace(offline_process, monkeypatch):
+    video, _ = offline_process
+    monkeypatch.setenv("USERPROFILE", str(video.parent))
+    monkeypatch.setenv("HOME", str(video.parent))
+    metadata = video.parent / "metadata.json"
+    metadata.write_text('{"title":"Explicit"}', encoding="utf-8")
+    args = Namespace(input=str(video), quiet=True, output=str(video.parent / "result.srt"),
+                     metadata_file="  ~/metadata.json  ", no_optimize=True, no_translate=True, no_synthesize=True)
+    assert process.run(args, {}) == EXIT.SUCCESS
+    assert (video.parent / "result.info.json").read_bytes() == metadata.read_bytes()
+
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_process_ignores_stale_config_metadata_when_subtitle_stage_is_disabled(offline_process, exists):
+    video, _ = offline_process
+    stale = video.parent / "unrelated.json"
+    if exists:
+        stale.write_text('{"title":"Unrelated video"}', encoding="utf-8")
+    final = video.parent / "result.srt"
+    args = Namespace(input=str(video), output=str(final), quiet=True, no_optimize=True,
+                     no_translate=True, no_synthesize=True)
+    assert process.run(args, {"translate": {"metadata_file": str(stale)}}) == EXIT.SUCCESS
+    assert not final.with_suffix(".info.json").exists()
+
+
+
+@pytest.mark.parametrize("dub_only", [False, True])
+def test_process_new_dot_directory_and_dub_only_preserve_sidecars(offline_process, dub_only):
+    video, _ = offline_process
+    video.with_suffix(".info.json").write_text('{"title":"Source"}', encoding="utf-8")
+    video.with_suffix(".jpg").write_bytes(b"cover")
+    destination = video.parent / "new.v2"
+    args = Namespace(input=str(video), output=str(destination) + "/", quiet=True, no_optimize=True,
+                     no_translate=True, dub_only=dub_only)
+    assert process.run(args, {}) == EXIT.SUCCESS
+    final = destination / ("clip_dubbed.mp4" if dub_only else "clip_captioned.mp4")
+    assert final.is_file()
+    assert final.with_suffix(".info.json").read_bytes() == video.with_suffix(".info.json").read_bytes()
+    assert final.with_suffix(".jpg").read_bytes() == b"cover"
+
+
+
+@pytest.mark.parametrize("extension", [".PNG", ".JPG", ".WEBP"])
+def test_preserve_sidecars_and_process_keep_custom_uppercase_cover(offline_process, case_sensitive_covers, extension):
+    video, _ = offline_process
+    source_cover = video.with_suffix(".jpg")
+    source_cover.write_bytes(b"source-cover")
+    final = video.parent / "final.mp4"
+    custom = final.with_suffix(extension)
+    custom.write_bytes(b"custom-cover")
+    preserve_sidecars(final, None, source_cover)
+    args = Namespace(input=str(video), output=str(final), quiet=True, no_optimize=True, no_translate=True)
+    assert process.run(args, {}) == EXIT.SUCCESS
+    assert custom.read_bytes() == b"custom-cover"
+    assert find_cover_file(final).name == custom.name
+    assert {p.name for p in video.parent.iterdir() if p.stem == "final"} == {"final.mp4", custom.name}

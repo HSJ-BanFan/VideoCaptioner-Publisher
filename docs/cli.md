@@ -250,7 +250,11 @@ videocaptioner process input.mp4 \
 videocaptioner download <URL> [-o 目录]
 ```
 
-支持 YouTube、B站等 yt-dlp 支持的平台。默认仅下载媒体；`--manual-subtitles` 只下载原语言人工字幕候选，不下载自动轨。候选未经核验不会跳过 ASR。
+支持 YouTube、B站等 yt-dlp 支持的平台。默认下载媒体，并保存同名的公开 `.info.json` 元数据和封面。元数据包含标题、作者、来源链接、简介、章节和标签，不保存 HTTP headers、cookies 或凭据；来源链接会移除用户名、密码和私密查询参数。
+
+`--no-metadata` 跳过元数据，`--no-thumbnail` 跳过封面。FFmpeg 可用时封面转为 JPEG，否则保留原格式。封面获取或转换失败不阻断媒体下载；转换失败时移除本次产生的不完整 JPEG，保留原始封面。
+
+`--manual-subtitles` 只下载原语言人工字幕候选，不下载自动轨。候选未经核验不会跳过 ASR。同名元数据和封面可供 `process` 保留及 `publish init` 自动发现，详见 [B站发布流程](bilibili-publishing.md)。
 
 ### `caption-source` — 字幕来源门禁
 

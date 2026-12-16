@@ -12,6 +12,7 @@ import pytest
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli.commands import download
 from videocaptioner.cli.main import main
+from videocaptioner.core.sidecar import find_cover_file
 
 
 def _mock_ytdl(monkeypatch):
@@ -122,6 +123,27 @@ def test_download_thumbnail_fetch_failure_keeps_video_and_metadata(monkeypatch, 
     assert (tmp_path / "talk.v1.mp4").is_file()
     assert (tmp_path / "talk.v1.info.json").is_file()
     assert not (tmp_path / "talk.v1.webp").exists()
+
+
+def test_download_to_publish_never_serializes_url_credentials(monkeypatch, tmp_path, capsys, offline_ytdlp):
+    monkeypatch.setattr(download.shutil, "which", lambda name: None)
+    info, _ = offline_ytdlp
+    dirty = "https://user:pass@example.invalid/watch?v=public&token=secret&auth=xyz&sig=123"
+    info.update(webpage_url=dirty, original_url=dirty, channel_url=dirty)
+    assert main(["download", "https://example.invalid/video", "-o", str(tmp_path), "-q"]) == EXIT.SUCCESS
+    video = tmp_path / "talk.v1.mp4"
+    text = video.with_suffix(".info.json").read_text(encoding="utf-8")
+    metadata = json.loads(text)
+    for field in ("webpage_url", "original_url", "channel_url"):
+        assert metadata[field] == "https://example.invalid/watch?v=public"
+    capsys.readouterr()
+    assert main(["publish", "init", str(video)]) == EXIT.SUCCESS
+    result = json.loads(capsys.readouterr().out)
+    plan_text = Path(result["plan_path"]).read_text(encoding="utf-8")
+    assert json.loads(plan_text)["source"] == "https://example.invalid/watch?v=public"
+    for private in ("user:pass", "secret", "auth=", "sig="):
+        assert private not in text
+        assert private not in plan_text
 
 
 @pytest.mark.parametrize("conversion_fails", [False, True])
@@ -376,3 +398,115 @@ def test_download_hints_for_youtube_429(monkeypatch, capsys) -> None:
     assert result == EXIT.RUNTIME_ERROR
     err = capsys.readouterr().err
     assert "YouTube rate-limited the current exit IP" in err
+
+
+def test_public_metadata_none():
+    assert download._public_metadata(None) is None
+
+
+@pytest.mark.parametrize('url', ['user:pass@example.com/watch?v=1', 'file:///private', 'https://user:pass@'])
+def test_public_metadata_omits_invalid_urls(url):
+    assert download._public_metadata({'webpage_url': url, 'original_url': url, 'channel_url': url}) == {}
+
+
+@pytest.mark.parametrize('raw_name', ['talk.jpg', 'talk.webp', 'talk.png', 'talk.'])
+@pytest.mark.parametrize('partial', [b'', b'truncated-jpeg'])
+@pytest.mark.parametrize('error_type', ['postprocessing', 'os'])
+def test_real_thumbnail_failure_retains_raw_cover(tmp_path, monkeypatch, raw_name, partial, error_type):
+    from yt_dlp import YoutubeDL
+    from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessorError
+    from yt_dlp.utils import replace_extension
+
+    raw = tmp_path / raw_name
+    raw_bytes = b'RIFF' + b'\x00' * 4 + b'WEBP' + b'raw-cover'
+    raw.write_bytes(raw_bytes if raw.suffix == '.jpg' else b'raw-cover')
+    after_fixup = raw.with_suffix('.webp') if raw.suffix == '.jpg' else raw
+    target = Path(replace_extension(str(after_fixup), 'jpg'))
+    with YoutubeDL({'quiet': True}) as ydl:
+        processors = []
+        monkeypatch.setattr(ydl, 'add_post_processor', lambda processor, **kw: processors.append(processor))
+        download._add_thumbnail_converter(ydl)
+        converter = processors[0]
+
+        def fail(inputs, outputs, **kwargs):
+            assert Path(inputs[0][0]) == after_fixup
+            assert Path(outputs[0][0]) == target
+            target.write_bytes(partial)
+            raise (FFmpegPostProcessorError if error_type == 'postprocessing' else OSError)('Offline conversion failure')
+
+        monkeypatch.setattr(converter, 'real_run_ffmpeg', fail)
+        info = {'thumbnails': [{'filepath': str(raw)}], '__files_to_move': {str(raw): str(raw)}}
+        assert converter.run(info) == ([], info)
+        assert not target.exists()
+        assert after_fixup.read_bytes() == (raw_bytes if raw.suffix == '.jpg' else b'raw-cover')
+        assert info['thumbnails'][0]['filepath'] == str(after_fixup)
+        assert info['__files_to_move'] == {str(after_fixup): str(after_fixup)}
+        if raw.suffix in {'.jpg', '.webp', '.png'}:
+            assert find_cover_file(tmp_path / 'talk.mp4') == after_fixup
+
+
+@pytest.mark.parametrize('preexisting', [False, True])
+@pytest.mark.parametrize('cleanup_denied', [False, True])
+def test_real_thumbnail_failure_preserves_successful_targets(tmp_path, monkeypatch, preexisting, cleanup_denied):
+    from yt_dlp import YoutubeDL
+
+    raw_covers = [tmp_path / f'talk{number}.webp' for number in range(2)]
+    targets = [raw.with_suffix('.jpg') for raw in raw_covers]
+    for raw in raw_covers:
+        raw.write_bytes(b'raw-cover')
+    if preexisting:
+        targets[1].write_bytes(b'existing-cover')
+    unlink = Path.unlink
+
+    def denied(path, *args, **kwargs):
+        if cleanup_denied and path == targets[1]:
+            raise OSError('Offline cleanup denied')
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', denied)
+    with YoutubeDL({'quiet': True}) as ydl:
+        processors = []
+        monkeypatch.setattr(ydl, 'add_post_processor', lambda processor, **kw: processors.append(processor))
+        download._add_thumbnail_converter(ydl)
+
+        def convert(inputs, outputs, **kwargs):
+            target = Path(outputs[0][0])
+            if target == targets[0]:
+                target.write_bytes(b'converted-cover')
+                return
+            if not preexisting:
+                target.write_bytes(b'partial')
+            raise OSError('Offline second conversion failure')
+
+        monkeypatch.setattr(processors[0], 'real_run_ffmpeg', convert)
+        info = {'thumbnails': [{'filepath': str(raw)} for raw in raw_covers],
+                '__files_to_move': {str(raw): str(raw) for raw in raw_covers}}
+        assert processors[0].run(info) == ([], info)
+        assert targets[0].read_bytes() == b'converted-cover'
+        assert info['thumbnails'][0]['filepath'] == str(targets[0])
+        assert info['__files_to_move'][str(targets[0])] == str(targets[0])
+        assert info['thumbnails'][1]['filepath'] == str(raw_covers[1])
+        assert targets[1].exists() is (preexisting or cleanup_denied)
+        if preexisting:
+            assert targets[1].read_bytes() == b'existing-cover'
+        assert all(raw.read_bytes() == b'raw-cover' for raw in raw_covers)
+
+
+
+@pytest.mark.parametrize("invalid", [True, False, float("nan"), float("inf"), -float("inf")])
+def test_public_metadata_rejects_invalid_scalars(invalid):
+    saved = download._public_metadata({
+        "id": invalid, "duration": invalid, "title": "Public title",
+        "chapters": [{"title": 12, "start_time": invalid, "end_time": invalid}],
+    })
+    assert saved == {"title": "Public title", "chapters": [{}]}
+    json.dumps(saved, allow_nan=False)
+
+
+
+@pytest.mark.parametrize("host", ["example.invalid:8443", "[2001:db8::1]:8443"])
+def test_download_public_urls_preserve_host_and_public_params(host):
+    url = f"https://user:pass@{host}/watch?v=public&token=secret&auth=xyz&sig=123"
+    saved = download._public_metadata(dict.fromkeys(["webpage_url", "original_url", "channel_url"], url))
+    assert saved == dict.fromkeys(["webpage_url", "original_url", "channel_url"],
+                                 f"https://{host}/watch?v=public")

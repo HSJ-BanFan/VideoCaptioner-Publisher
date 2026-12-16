@@ -1,6 +1,7 @@
 """process command — full pipeline: transcribe → optimize → translate → synthesize/dub."""
 
 from argparse import Namespace
+from collections.abc import Iterable
 from copy import deepcopy
 from pathlib import Path
 
@@ -8,6 +9,13 @@ from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
 from videocaptioner.core.sidecar import find_cover_file, find_metadata_file, preserve_sidecars
+
+
+def _check_protected_outputs(paths: Iterable[Path], protected_source_paths: set[Path]) -> bool:
+    if any(path.resolve() in protected_source_paths for path in paths):
+        output.error("Output must not overwrite the input, metadata, cover, reviewed subtitle or source review")
+        return False
+    return True
 
 
 def run(args: Namespace, config: dict) -> int:
@@ -81,8 +89,12 @@ def run(args: Namespace, config: dict) -> int:
         return EXIT.USAGE_ERROR
 
     out_arg = getattr(args, "output", None)
-    metadata_arg = getattr(args, "metadata_file", None) or get(config, "translate.metadata_file", "")
-    metadata_path = Path(metadata_arg) if metadata_arg else find_metadata_file(path)
+    will_run_subtitle = not no_optimize or not no_translate
+    metadata_arg = getattr(args, "metadata_file", None)
+    if not metadata_arg and will_run_subtitle:
+        metadata_arg = get(config, "translate.metadata_file", "")
+    metadata_arg = str(metadata_arg or "").strip()
+    metadata_path = Path(metadata_arg).expanduser() if metadata_arg else find_metadata_file(path)
     cover_path = find_cover_file(path)
     if metadata_path is not None and not metadata_path.is_file():
         output.error(f"Metadata file not found: {metadata_path}")
@@ -92,16 +104,11 @@ def run(args: Namespace, config: dict) -> int:
     if source.subtitle:
         protected_source_paths.add(source.subtitle.resolve())
         protected_source_paths.add(Path(source_review or path.with_suffix(".caption-source.json")).resolve())
-    if out_arg and Path(out_arg).resolve() in protected_source_paths:
-        output.error("Output must not overwrite the input, metadata, cover, reviewed subtitle or source review")
+    if out_arg and not _check_protected_outputs((Path(out_arg),), protected_source_paths):
         return EXIT.USAGE_ERROR
     if out_arg:
         out_path = Path(out_arg)
-        # If it looks like a file path (has extension), use its parent as dir
-        if out_path.is_dir() or out_arg.endswith(("/", "\\")):
-            out_dir = out_path
-        else:
-            out_dir = out_path.parent if out_path.suffix else out_path
+        out_dir = out_path if _is_output_directory(out_arg) else out_path.parent
     else:
         out_dir = path.parent
 
@@ -111,15 +118,13 @@ def run(args: Namespace, config: dict) -> int:
     is_subtitle_only = no_synthesize and not do_dub
     explicit_subtitle_out = _resolve_explicit_subtitle_output(out_arg) if is_subtitle_only else None
     if explicit_subtitle_out is not None:
-        if explicit_subtitle_out.resolve() == path.resolve():
-            output.error(f"Output path must not overwrite input file: {explicit_subtitle_out}")
+        if not _check_protected_outputs((explicit_subtitle_out,), protected_source_paths):
             return EXIT.USAGE_ERROR
         from videocaptioner.cli.validators import validate_output_format
         err = validate_output_format(explicit_subtitle_out)
         if err is not None:
             return err
-    elif not is_subtitle_only and Path(final_output_path).resolve() == path.resolve():
-        output.error(f"Output path must not overwrite input file: {final_output_path}")
+    elif not is_subtitle_only and not _check_protected_outputs((Path(final_output_path),), protected_source_paths):
         return EXIT.USAGE_ERROR
 
     dubbed_video_path: str | None = None
@@ -132,7 +137,6 @@ def run(args: Namespace, config: dict) -> int:
     # Word timestamps are useful for semantic splitting/optimization in Step 2,
     # but must NOT be requested when Step 2 is skipped (otherwise raw word cues
     # would leak straight into dubbing/synthesis).
-    will_run_subtitle = not no_optimize or not no_translate
     need_word_ts = will_run_subtitle and not (no_optimize and no_split)
     out_fmt = get(config, "output.format", "srt")
 
@@ -146,13 +150,48 @@ def run(args: Namespace, config: dict) -> int:
             candidate_sub = out_dir / f"{path.stem}_asr.srt"
         subtitle_path = str(candidate_sub)
         tr_format = default_sub_ext
-    if source.subtitle and Path(subtitle_path).resolve() in protected_source_paths:
+    if Path(subtitle_path).resolve() in protected_source_paths:
         subtitle_path = str(out_dir / f"{path.stem}_source.{tr_format}")
-    if source.subtitle and any(p.resolve() in protected_source_paths for p in (
+    if not _check_protected_outputs((
         Path(subtitle_path), Path(subtitle_path).with_suffix(".caption-selection.json"),
-    )):
-        output.error("Working subtitle path conflicts with reviewed source or review")
+    ), protected_source_paths):
         return EXIT.USAGE_ERROR
+
+    if will_run_subtitle:
+        if explicit_subtitle_out is not None:
+            processed_path = str(explicit_subtitle_out)
+            sub_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
+        elif do_dub or not no_synthesize:
+            # JSON preserves source text and spoken punctuation for dubbing.
+            processed_path = str(out_dir / f"{path.stem}_processed.json")
+            sub_format = "json"
+        else:
+            processed_ext = out_fmt if is_subtitle_only else "srt"
+            processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
+            sub_format = out_fmt
+        if Path(processed_path).resolve() in protected_source_paths:
+            processed_path = str(out_dir / f"{path.stem}_localized.{sub_format}")
+        if not _check_protected_outputs((
+            Path(processed_path), Path(processed_path).with_suffix(".context.json"),
+        ), protected_source_paths):
+            return EXIT.USAGE_ERROR
+
+    if do_dub:
+        is_audio = path.suffix.lstrip(".").lower() in audio_extensions
+        dub_audio_path = str(out_dir / f"{path.stem}_dubbed.wav")
+        if is_audio:
+            dub_video_path = None
+        elif no_synthesize:
+            dub_video_path = final_output_path
+        else:
+            dub_video_path = str(out_dir / f"{path.stem}_dubbed{path.suffix}")
+        dub_report_path = Path(dub_audio_path).with_suffix(".dubbing.json")
+        synced_srt_path = out_dir / f"{path.stem}_dub_synced.srt"
+        dub_outputs = [Path(dub_audio_path), dub_report_path, synced_srt_path, synced_srt_path.with_suffix(".json")]
+        if dub_video_path:
+            dub_outputs.append(Path(dub_video_path))
+        if not _check_protected_outputs(dub_outputs, protected_source_paths):
+            return EXIT.USAGE_ERROR
 
     tr_args = Namespace(
         input=str(path), output=subtitle_path, format=tr_format, word_timestamps=need_word_ts,
@@ -191,23 +230,6 @@ def run(args: Namespace, config: dict) -> int:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Processing subtitles...")
 
-        if explicit_subtitle_out is not None:
-            processed_path = str(explicit_subtitle_out)
-            sub_format = explicit_subtitle_out.suffix.lstrip(".") or out_fmt
-        elif do_dub or not no_synthesize:
-            # Preserve both original_subtitle (source_text) and spoken Chinese punctuation (。？！)
-            # in JSON so DubbingPipeline never loses sentence boundaries.
-            processed_path = str(out_dir / f"{path.stem}_processed.json")
-            sub_format = "json"
-        else:
-            processed_ext = out_fmt if is_subtitle_only else "srt"
-            processed_path = str(out_dir / f"{path.stem}_processed.{processed_ext}")
-            sub_format = out_fmt
-        if source.subtitle and Path(processed_path).resolve() in protected_source_paths:
-            processed_path = str(out_dir / f"{path.stem}_localized.{sub_format}")
-        if source.subtitle and Path(processed_path).resolve() in protected_source_paths:
-            output.error("Processed output conflicts with reviewed source or review")
-            return EXIT.USAGE_ERROR
         resolved_metadata_file = str(metadata_path) if metadata_path else ""
 
         # Dubbing always needs intact natural sentences; post-WordBoundary splitting happens in dub.
@@ -218,8 +240,7 @@ def run(args: Namespace, config: dict) -> int:
         sub_config.setdefault("subtitle", {})["display_split"] = effective_display_split
         if (do_dub or not no_synthesize) and explicit_subtitle_out is None:
             sub_config.setdefault("output", {})["format"] = "json"
-        if resolved_metadata_file:
-            sub_config.setdefault("translate", {})["metadata_file"] = resolved_metadata_file
+        sub_config.setdefault("translate", {})["metadata_file"] = resolved_metadata_file
 
         sub_args = Namespace(
             input=subtitle_path,
@@ -273,7 +294,6 @@ def run(args: Namespace, config: dict) -> int:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Dubbing...")
 
-        is_audio = path.suffix.lstrip(".").lower() in audio_extensions
         if Path(subtitle_path).suffix.lower() == ".json":
             text_track = "target" if not no_translate else "original"
         elif not no_translate:
@@ -281,13 +301,6 @@ def run(args: Namespace, config: dict) -> int:
             text_track = "second" if layout_for_dub == "source-above" else "first"
         else:
             text_track = "first"
-        dub_audio_path = str(out_dir / f"{path.stem}_dubbed.wav")
-        if is_audio:
-            dub_video_path = None
-        elif no_synthesize:
-            dub_video_path = final_output_path
-        else:
-            dub_video_path = str(out_dir / f"{path.stem}_dubbed{path.suffix}")
         dub_args = Namespace(
             subtitle=subtitle_path,
             video=None if is_audio else str(path),
@@ -334,8 +347,6 @@ def run(args: Namespace, config: dict) -> int:
             return ret
         dubbed_video_path = dub_video_path
         # Sync subtitle timestamps to actual dubbed speech schedule for downstream video synthesis
-        dub_report_path = Path(dub_audio_path).with_suffix(".dubbing.json")
-        synced_srt_path = out_dir / f"{path.stem}_dub_synced.srt"
         if dub_report_path.exists():
             physical_srt_input = Path(subtitle_path).suffix.lower() == ".srt"
             subtitle_path = _sync_subtitle_to_dubbing_plan(
@@ -388,18 +399,15 @@ def run(args: Namespace, config: dict) -> int:
     return EXIT.SUCCESS
 
 
+def _is_output_directory(out_arg: str) -> bool:
+    """Honor existing directories and trailing separators, including dotted new dirs."""
+    path = Path(out_arg)
+    return path.is_dir() or out_arg.endswith(("/", "\\")) or not path.suffix
+
+
 def _resolve_explicit_subtitle_output(out_arg: str | None) -> Path | None:
     """Return explicit file path when -o targets a subtitle file rather than a directory."""
-    if not out_arg:
-        return None
-    if out_arg.endswith(("/", "\\")):
-        return None
-    out_path = Path(out_arg)
-    if out_path.is_dir():
-        return None
-    if out_path.suffix:
-        return out_path
-    return None
+    return Path(out_arg) if out_arg and not _is_output_directory(out_arg) else None
 
 
 def _resolve_final_output_path(
@@ -410,10 +418,8 @@ def _resolve_final_output_path(
     no_synthesize: bool,
     is_audio: bool,
 ) -> str:
-    if output_arg:
-        out_path = Path(output_arg)
-        if out_path.suffix and not out_path.is_dir() and not output_arg.endswith(("/", "\\")):
-            return str(out_path)
+    if output_arg and not _is_output_directory(output_arg):
+        return str(Path(output_arg))
     suffix = ".wav" if is_audio and do_dub else input_path.suffix
     if do_dub and no_synthesize:
         return str(out_dir / f"{input_path.stem}_dubbed{suffix}")
