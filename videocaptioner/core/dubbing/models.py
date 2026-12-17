@@ -6,6 +6,7 @@ from typing import Literal, Optional
 
 DubbingProvider = Literal["siliconflow", "gemini", "edge"]
 FitMode = Literal["none", "tempo"]
+SchedulerMode = Literal["legacy", "global_qp"]
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,26 @@ class DubbingConfig:
     native_rate_resynthesis: bool = True
     native_rate_min_speed: float = 1.15
     native_rate_max_speed: float = 1.40
+    scheduler: SchedulerMode = "legacy"
+    global_qp_min_rate: float = 1.0
+    global_qp_soft_max_rate: Optional[float] = None
+    global_qp_w_soft_speed: float = 250.0
+    global_qp_w_soft_speed_l1: float = 12.0
+    global_qp_abs_soft_speed: Optional[float] = 1.28
+    global_qp_abs_hard_speed: Optional[float] = 1.40
+    global_qp_soft_max_cps: Optional[float] = 6.8
+    global_qp_hard_max_cps: Optional[float] = 8.0
+    global_qp_smooth_pause_decay_ms: float = 1000.0
+    global_qp_native_deadzone: float = 0.12
+    pilot_speed_calibration: bool = False
+    pilot_sample_size: int = 20
+    pilot_target_occupancy: float = 0.88
+    pilot_min_speed: float = 0.92
+    pilot_max_speed: float = 1.12
+    pause_aware_grouping: bool = False
+    pause_vad_model_path: str = ""
+    pause_silence_break_ms: int = 380
+    source_audio_path: str = ""
     audio_mode: str = "replace"
     audio_mix_preset: Optional[str] = None
     audio_mix_original_volume: Optional[float] = None

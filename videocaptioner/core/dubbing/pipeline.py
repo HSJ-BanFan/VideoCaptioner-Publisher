@@ -7,10 +7,12 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
+
+import numpy as np
 
 from videocaptioner.core.speech import (
     SpeechProviderConfig,
@@ -27,7 +29,26 @@ from .audio import (
     mux_dubbed_audio,
     trim_speech_padding,
 )
+from .global_scheduler import (
+    GlobalScheduleParams,
+    GlobalScheduleResult,
+    ScheduleGroupInput,
+    compute_perceptual_rate_bounds,
+    solve_global_schedule,
+)
 from .models import DubbingConfig, DubbingResult, DubbingSegment, SpeakerProfile
+from .pause_aware import (
+    compute_adaptive_pause_gap_ms,
+    extract_source_speech_mask,
+    has_acoustic_silence_barrier,
+    refine_segments_with_speech_mask,
+    resolve_vad_method,
+)
+from .pilot_calibration import (
+    PilotCalibrationParams,
+    compute_calibrated_speed,
+    select_pilot_indices,
+)
 from .rewriter import rewrite_segments_if_needed
 from .subtitle_parser import load_dubbing_segments
 
@@ -94,6 +115,56 @@ def _spoken_units(text: str) -> float:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin_words = len(re.findall(r"[A-Za-z0-9]+", text))
     return cjk + latin_words * 1.5
+
+
+def estimate_provider_rate_gain_beta(
+    pilot_samples: list[dict[str, Any]],
+    base_durations_ms: dict[int, int],
+    *,
+    base_speed: float,
+    probe_speed: float = 1.0,
+    prior_beta: float = 0.97,
+    min_samples: int = 3,
+    min_speed_delta: float = 0.03,
+) -> tuple[float, str]:
+    """Estimate the provider's power-law rate gain beta from paired pilot/base clips."""
+    if (
+        not math.isfinite(base_speed)
+        or base_speed <= 0
+        or not math.isfinite(probe_speed)
+        or probe_speed <= 0
+    ):
+        return prior_beta, "prior"
+    if abs(base_speed - probe_speed) < min_speed_delta - 1e-12:
+        return prior_beta, "prior"
+    log_speed_ratio = math.log(base_speed / probe_speed)
+    if abs(log_speed_ratio) < 1e-9:
+        return prior_beta, "prior"
+    estimates: list[float] = []
+    for sample in pilot_samples or []:
+        if not isinstance(sample, dict) or not sample.get("ok", False):
+            continue
+        try:
+            raw_group_id = sample.get("group_id")
+            raw_probe_duration = sample.get("trimmed_duration_ms")
+            if raw_group_id is None or raw_probe_duration is None:
+                continue
+            group_id = int(raw_group_id)
+            probe_duration = int(raw_probe_duration)
+            base_duration = int(base_durations_ms.get(group_id, 0))
+        except (TypeError, ValueError):
+            continue
+        if probe_duration <= 0 or base_duration <= 0:
+            continue
+        estimate = math.log(probe_duration / base_duration) / log_speed_ratio
+        if math.isfinite(estimate):
+            estimates.append(estimate)
+    if len(estimates) < max(1, min_samples):
+        return prior_beta, "prior"
+    beta = float(np.median(np.asarray(estimates, dtype=np.float64)))
+    if not math.isfinite(beta):
+        return prior_beta, "prior"
+    return max(0.85, min(1.05, beta)), "pilot_empirical"
 
 
 def _minimum_fitted_duration_ms(duration_ms: int, max_speed: float) -> int:
@@ -179,6 +250,7 @@ class _PhraseGroup:
     warning: Optional[str] = None
     initial_trimmed_duration_ms: int = 0
     native_speed_factor: float = 1.0
+    coverage_fill_rate: float = 1.0
     atempo_factor: float = 1.0
     effective_speed_factor: float = 1.0
     speed_method: str = "none"
@@ -216,6 +288,107 @@ class DubbingPipeline:
     def __init__(self, config: DubbingConfig):
         if not math.isfinite(config.max_speed) or config.max_speed < 1.0:
             raise ValueError("Dubbing hard speed limit must be finite and at least 1.0")
+        if config.scheduler not in {"legacy", "global_qp"}:
+            raise ValueError(f"Unsupported dubbing scheduler: {config.scheduler}")
+        if (
+            not math.isfinite(config.global_qp_min_rate)
+            or config.global_qp_min_rate <= 0
+            or config.global_qp_min_rate > config.max_speed
+        ):
+            raise ValueError(
+                "global_qp_min_rate must be finite, positive, and no larger than max_speed"
+            )
+        if config.global_qp_soft_max_rate is not None:
+            soft_rate = config.global_qp_soft_max_rate
+            if (
+                not math.isfinite(soft_rate)
+                or soft_rate < 1.0
+                or soft_rate < config.global_qp_min_rate
+                or soft_rate > config.max_speed
+            ):
+                raise ValueError(
+                    "global_qp_soft_max_rate must be finite, at least 1.0, "
+                    "at least global_qp_min_rate, and no larger than max_speed"
+                )
+        if (
+            not math.isfinite(config.global_qp_w_soft_speed)
+            or config.global_qp_w_soft_speed < 0
+        ):
+            raise ValueError("global_qp_w_soft_speed must be finite and non-negative")
+        if (
+            not math.isfinite(config.global_qp_w_soft_speed_l1)
+            or config.global_qp_w_soft_speed_l1 < 0
+        ):
+            raise ValueError(
+                "global_qp_w_soft_speed_l1 must be finite and non-negative"
+            )
+        for name in (
+            "global_qp_abs_soft_speed",
+            "global_qp_abs_hard_speed",
+        ):
+            value = getattr(config, name)
+            if value is not None and (
+                not math.isfinite(value) or value < 1.0
+            ):
+                raise ValueError(
+                    f"{name} must be finite and at least 1.0 when set"
+                )
+        if (
+            config.global_qp_abs_soft_speed is not None
+            and config.global_qp_abs_hard_speed is not None
+            and config.global_qp_abs_soft_speed > config.global_qp_abs_hard_speed
+        ):
+            raise ValueError(
+                "global_qp_abs_soft_speed must not exceed global_qp_abs_hard_speed"
+            )
+        for name in (
+            "global_qp_soft_max_cps",
+            "global_qp_hard_max_cps",
+        ):
+            value = getattr(config, name)
+            if value is not None and (
+                not math.isfinite(value) or value <= 0
+            ):
+                raise ValueError(
+                    f"{name} must be finite and positive when set"
+                )
+        if (
+            config.global_qp_soft_max_cps is not None
+            and config.global_qp_hard_max_cps is not None
+            and config.global_qp_soft_max_cps > config.global_qp_hard_max_cps
+        ):
+            raise ValueError(
+                "global_qp_soft_max_cps must not exceed global_qp_hard_max_cps"
+            )
+        if (
+            not math.isfinite(config.global_qp_smooth_pause_decay_ms)
+            or config.global_qp_smooth_pause_decay_ms < 0
+        ):
+            raise ValueError(
+                "global_qp_smooth_pause_decay_ms must be finite and non-negative"
+            )
+        if (
+            not math.isfinite(config.global_qp_native_deadzone)
+            or config.global_qp_native_deadzone < 0
+            or config.global_qp_native_deadzone >= 1.0
+        ):
+            raise ValueError("global_qp_native_deadzone must be in [0, 1)")
+        if config.pilot_sample_size < 1:
+            raise ValueError("pilot_sample_size must be at least 1")
+        if (
+            not math.isfinite(config.pilot_target_occupancy)
+            or config.pilot_target_occupancy <= 0
+        ):
+            raise ValueError("pilot_target_occupancy must be finite and positive")
+        if not math.isfinite(config.pilot_min_speed) or config.pilot_min_speed <= 0:
+            raise ValueError("pilot_min_speed must be finite and positive")
+        if (
+            not math.isfinite(config.pilot_max_speed)
+            or config.pilot_max_speed < config.pilot_min_speed
+        ):
+            raise ValueError("pilot_max_speed must be finite and at least pilot_min_speed")
+        if config.pause_silence_break_ms <= 0:
+            raise ValueError("pause_silence_break_ms must be positive")
         self.config = config
         speech_config = SpeechProviderConfig(
             provider=config.provider,
@@ -258,14 +431,39 @@ class DubbingPipeline:
         cb(8, "rewriting long lines")
         rewrite_segments_if_needed(segments, self.config)
 
-        groups = self._build_phrase_groups(segments)
+        speech_mask: Optional[np.ndarray] = None
+        pause_aware_stats: dict[str, Any] = {}
+        pause_gap_ms: Optional[int] = None
+        if self.config.pause_aware_grouping:
+            cb(8, "refining pause-aware source timing")
+            speech_mask, pause_aware_stats = self._prepare_pause_aware_segments(
+                segments, video_path
+            )
+            if speech_mask is not None:
+                pause_gap_ms = compute_adaptive_pause_gap_ms(segments)
+                pause_aware_stats["adaptive_pause_gap_ms"] = pause_gap_ms
+        groups, silence_barrier_breaks = self._build_phrase_groups_with_stats(
+            segments,
+            speech_mask=speech_mask,
+            pause_gap_ms=pause_gap_ms,
+        )
+        if pause_aware_stats:
+            pause_aware_stats["silence_barrier_breaks"] = silence_barrier_breaks
         total_groups = len(groups)
         workers = max(1, min(self.config.tts_workers, len(segments)))
+        effective_base_speed = float(self.config.speed)
+        pilot_stats: dict[str, Any] = {}
+        if self.config.scheduler == "global_qp":
+            cb(9, "calibrating pilot voice speed")
+            effective_base_speed, pilot_stats = self._run_pilot_calibration(groups, work)
 
         completed = 0
         with ThreadPoolExecutor(max_workers=workers) as executor:
+            base_speed_arg = effective_base_speed if self.config.scheduler == "global_qp" else None
             future_to_pos = {
-                executor.submit(self._synthesize_and_trim_group, grp, work): pos
+                executor.submit(
+                    self._synthesize_and_trim_group, grp, work, speed=base_speed_arg
+                ): pos
                 for pos, grp in enumerate(groups)
             }
             ordered_groups: list[_PhraseGroup | None] = [None] * total_groups
@@ -280,13 +478,28 @@ class DubbingPipeline:
 
         groups = [grp for grp in ordered_groups if grp is not None]
 
+        base_cache_hits = sum(1 for grp in groups if grp.raw_cache_hit)
+        base_synthesis_requests = len(groups) - base_cache_hits
         for grp in groups:
             grp.initial_trimmed_duration_ms = grp.trimmed_duration_ms
-        cb(81, "native-rate resynthesis")
-        native_stats = self._apply_native_rate_resynthesis(groups, work)
+        native_stats: dict[str, Any] = {}
+        global_stats: dict[str, Any] = {}
+        if self.config.scheduler == "global_qp":
+            cb(81, "global scheduling and native resynthesis")
+            warnings, global_stats = self._run_global_qp(
+                groups,
+                work,
+                effective_base_speed,
+                base_synthesis_requests=base_synthesis_requests,
+                base_cache_hits=base_cache_hits,
+                pilot_stats=pilot_stats,
+            )
+        else:
+            cb(81, "native-rate resynthesis")
+            native_stats = self._apply_native_rate_resynthesis(groups, work)
 
-        cb(82, "scheduling and fitting phrase groups")
-        warnings = self._schedule_and_fit_groups(groups, work)
+            cb(82, "scheduling and fitting phrase groups")
+            warnings = self._schedule_and_fit_groups(groups, work)
 
         timeline_items = [(grp.fitted_path, grp.actual_start_ms) for grp in groups]
         duration_ms = max(
@@ -333,6 +546,10 @@ class DubbingPipeline:
             display_cue_count=len(display_cues),
             display_timing_sources=display_timing_sources,
             native_stats=native_stats,
+            effective_base_speed=effective_base_speed,
+            pilot_stats=pilot_stats,
+            global_stats=global_stats,
+            pause_aware_stats=pause_aware_stats,
         )
         cb(100, "completed")
         return DubbingResult(
@@ -376,12 +593,112 @@ class DubbingPipeline:
             and a.clone_audio_text == b.clone_audio_text
         )
 
-    def _build_phrase_groups(self, segments: list[DubbingSegment]) -> list[_PhraseGroup]:
+    def _prepare_pause_aware_segments(
+        self,
+        segments: list[DubbingSegment],
+        video_path: Optional[str],
+    ) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+        media_path = (self.config.source_audio_path or "").strip() or (video_path or "")
+        stats: dict[str, Any] = {
+            "enabled": True,
+            "method": "none",
+            "source_media": media_path or None,
+            "vad_model_path": self.config.pause_vad_model_path or None,
+        }
+        if not media_path:
+            stats["skipped_reason"] = "no_source_audio_or_video"
+            return None, stats
+        if not Path(media_path).exists():
+            stats["skipped_reason"] = "source_media_not_found"
+            return None, stats
+        attempted_method = resolve_vad_method(self.config.pause_vad_model_path or None)
+        try:
+            speech_mask, frame_ms = extract_source_speech_mask(
+                media_path,
+                vad_model_path=self.config.pause_vad_model_path or None,
+                threshold=0.5,
+                frame_ms=32.0,
+            )
+        except Exception as exc:
+            stats["attempted_method"] = attempted_method
+            stats["skipped_reason"] = f"speech_mask_extraction_failed: {exc}"
+            return None, stats
+        refine_stats = refine_segments_with_speech_mask(
+            segments,
+            speech_mask,
+            frame_ms=frame_ms,
+            method=attempted_method,
+        )
+        stats.update(
+            {
+                "method": refine_stats.method,
+                "frame_ms": round(float(frame_ms), 3),
+                "refine_stats": asdict(refine_stats),
+                "segments_total": refine_stats.segments_total,
+                "segments_trimmed_end": refine_stats.segments_trimmed_end,
+                "segments_trimmed_start": refine_stats.segments_trimmed_start,
+                "reclaimed_trailing_ms": refine_stats.reclaimed_trailing_ms,
+                "reclaimed_leading_ms": refine_stats.reclaimed_leading_ms,
+                "reclaimed_trailing_s": round(refine_stats.reclaimed_trailing_ms / 1000.0, 3),
+                "reclaimed_leading_s": round(refine_stats.reclaimed_leading_ms / 1000.0, 3),
+            }
+        )
+        return speech_mask, stats
+
+    def _build_phrase_groups(
+        self,
+        segments: list[DubbingSegment],
+        *,
+        speech_mask: Optional[np.ndarray] = None,
+        pause_gap_ms: Optional[int] = None,
+    ) -> list[_PhraseGroup]:
+        groups, _breaks = self._build_phrase_groups_with_stats(
+            segments,
+            speech_mask=speech_mask,
+            pause_gap_ms=pause_gap_ms,
+        )
+        return groups
+
+    def _build_phrase_groups_with_stats(
+        self,
+        segments: list[DubbingSegment],
+        *,
+        speech_mask: Optional[np.ndarray] = None,
+        pause_gap_ms: Optional[int] = None,
+    ) -> tuple[list[_PhraseGroup], int]:
         if not self.config.merge_phrases or len(segments) <= 1:
-            return [self._finalize_group(gid, [seg]) for gid, seg in enumerate(segments, 1)]
+            return [
+                self._finalize_group(gid, [seg]) for gid, seg in enumerate(segments, 1)
+            ], 0
 
         max_dur = max(1500, self.config.max_group_duration_ms)
         continuation_span = max(max_dur, min(12000, max_dur * 2))
+        pause_aware_active = bool(
+            self.config.pause_aware_grouping and speech_mask is not None
+        )
+        if pause_aware_active:
+            gap_threshold = (
+                int(pause_gap_ms)
+                if pause_gap_ms is not None
+                else compute_adaptive_pause_gap_ms(segments)
+            )
+        else:
+            gap_threshold = 350
+        barrier_boundaries: set[tuple[int, int]] = set()
+
+        def acoustic_barrier(left: DubbingSegment, right: DubbingSegment) -> bool:
+            if not pause_aware_active or speech_mask is None:
+                return False
+            blocked = has_acoustic_silence_barrier(
+                speech_mask,
+                int(left.end_ms),
+                int(right.start_ms),
+                frame_ms=32.0,
+                min_silence_ms=self.config.pause_silence_break_ms,
+            )
+            if blocked:
+                barrier_boundaries.add((id(left), id(right)))
+            return blocked
 
         # Level 1: Build atomic clause runs so mid-clause breaks are never split
         clause_runs: list[list[DubbingSegment]] = []
@@ -398,7 +715,8 @@ class DubbingPipeline:
             run_limit = max(7500, continuation_span) if seg.source_text else 7500
             if (
                 not self._same_voice_identity(seg, nxt)
-                or gap >= 350
+                or gap >= gap_threshold
+                or acoustic_barrier(seg, nxt)
                 or _ends_with_clause_punct(boundary_ref)
                 or (not seg.source_text and _ends_with_clause_punct(seg.text_for_tts))
                 or ending_punctuation(seg.text_for_tts) in {"?", "!", "？", "！"}
@@ -439,7 +757,8 @@ class DubbingPipeline:
 
             if (
                 not self._same_voice_identity(prev_last, run_first)
-                or gap >= 350
+                or gap >= gap_threshold
+                or acoustic_barrier(prev_last, run_first)
                 or _source_sentence_ends(prev_last)
                 or combined_span > allowed_span
                 or combined_units > allowed_units
@@ -452,7 +771,13 @@ class DubbingPipeline:
         if cur_grp:
             raw_groups.append(cur_grp)
 
-        return [self._finalize_group(gid, grp_segs) for gid, grp_segs in enumerate(raw_groups, 1)]
+        return (
+            [
+                self._finalize_group(gid, grp_segs)
+                for gid, grp_segs in enumerate(raw_groups, 1)
+            ],
+            len(barrier_boundaries),
+        )
 
     @staticmethod
     def _finalize_group(gid: int, grp_segs: list[DubbingSegment]) -> _PhraseGroup:
@@ -726,18 +1051,918 @@ class DubbingPipeline:
         stats["wall_seconds"] = round(time.perf_counter() - started, 4)
         return stats
 
+    def _synthesize_at_speeds(
+        self,
+        groups: list[_PhraseGroup],
+        work: Path,
+        candidates: list[tuple[int, float]],
+    ) -> list[tuple[int, float, Optional[_PhraseGroup], Optional[Exception]]]:
+        if not candidates:
+            return []
+        locks: dict[str, threading.Lock] = {}
+        for index, speed in candidates:
+            grp = groups[index]
+            key = self._raw_cache_key(grp.tts_text, grp.segments[0], speed=speed)
+            locks.setdefault(key, threading.Lock())
+
+        def synthesize(index: int, speed: float) -> _PhraseGroup:
+            grp = groups[index]
+            key = self._raw_cache_key(grp.tts_text, grp.segments[0], speed=speed)
+            with locks[key]:
+                return self._synthesize_and_trim_group_at_speed(grp, work, speed)
+
+        results: dict[
+            tuple[int, float], tuple[Optional[_PhraseGroup], Optional[Exception]]
+        ] = {}
+        max_workers = max(1, min(self.config.tts_workers, len(candidates)))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_item = {
+                executor.submit(synthesize, index, speed): (index, speed)
+                for index, speed in candidates
+            }
+            for future in as_completed(future_to_item):
+                item = future_to_item[future]
+                try:
+                    results[item] = (future.result(), None)
+                except Exception as exc:
+                    results[item] = (None, exc)
+        return [
+            (index, speed, results[(index, speed)][0], results[(index, speed)][1])
+            for index, speed in candidates
+        ]
+
+    def _run_pilot_calibration(
+        self, groups: list[_PhraseGroup], work: Path
+    ) -> tuple[float, dict[str, Any]]:
+        started = time.perf_counter()
+        base_speed = float(self.config.speed)
+        params = PilotCalibrationParams(
+            sample_size=self.config.pilot_sample_size,
+            probe_speed=1.0,
+            target_occupancy=self.config.pilot_target_occupancy,
+            min_base_speed=self.config.pilot_min_speed,
+            max_base_speed=self.config.pilot_max_speed,
+            speed_step=0.01,
+        )
+        stats: dict[str, Any] = {
+            "enabled": bool(self.config.pilot_speed_calibration),
+            "supported": bool(getattr(self.synthesizer, "supports_request_speed", False)),
+            "base_speed": base_speed,
+            "probe_speed": params.probe_speed,
+            "estimator": params.estimator,
+            "candidates": 0,
+            "synthesis_requests": 0,
+            "cache_hits": 0,
+            "failed_samples": 0,
+            "wall_seconds": 0.0,
+            "params": asdict(params),
+        }
+
+        def finish(speed: float, reason: Optional[str] = None) -> tuple[float, dict[str, Any]]:
+            if reason is not None:
+                stats["skipped_reason"] = reason
+            stats["wall_seconds"] = round(time.perf_counter() - started, 4)
+            stats["calibrated_speed"] = speed
+            stats["calibrated_base_speed"] = speed
+            return speed, stats
+
+        if not self.config.pilot_speed_calibration:
+            return finish(base_speed, "disabled")
+        if not stats["supported"]:
+            return finish(base_speed, "provider_does_not_support_request_speed")
+        if not groups:
+            return finish(base_speed, "no_groups")
+
+        gaps = [self._group_gap_ms(groups, index) for index in range(len(groups))]
+        windows: list[int] = []
+        for index, grp in enumerate(groups):
+            if index + 1 < len(groups):
+                available_end = min(
+                    grp.end_ms,
+                    groups[index + 1].start_ms - gaps[index],
+                )
+                windows.append(max(0, int(available_end - grp.start_ms)))
+            else:
+                windows.append(max(0, int(grp.end_ms - grp.start_ms)))
+        units = [_spoken_units(grp.tts_text) for grp in groups]
+        selected = select_pilot_indices(
+            windows,
+            units,
+            params.sample_size,
+            params.min_window_ms,
+            params.min_spoken_units,
+        )
+        stats["selected_indices"] = selected
+        stats["selected_group_ids"] = [groups[index].group_id for index in selected]
+        stats["candidates"] = len(selected)
+        if not selected:
+            return finish(base_speed, "no_eligible_samples")
+
+        candidates = [(index, params.probe_speed) for index in selected]
+        raw_results = self._synthesize_at_speeds(groups, work, candidates)
+        durations: list[int] = []
+        sample_windows: list[int] = []
+        samples: list[dict[str, Any]] = []
+        failures = 0
+        cache_hits = 0
+        requests = 0
+        for index, speed, replacement, error in raw_results:
+            entry: dict[str, Any] = {
+                "group_id": groups[index].group_id,
+                "source_window_ms": windows[index],
+                "request_speed": speed,
+            }
+            if error is not None or replacement is None:
+                failures += 1
+                requests += 1
+                entry.update({"ok": False, "error": str(error)})
+                samples.append(entry)
+                continue
+            if replacement.raw_cache_hit:
+                cache_hits += 1
+            else:
+                requests += 1
+            durations.append(int(replacement.trimmed_duration_ms))
+            sample_windows.append(windows[index])
+            entry.update(
+                {
+                    "ok": True,
+                    "trimmed_duration_ms": int(replacement.trimmed_duration_ms),
+                    "raw_cache_hit": bool(replacement.raw_cache_hit),
+                }
+            )
+            samples.append(entry)
+
+        stats.update(
+            {
+                "samples": samples,
+                "accepted_samples": len(durations),
+                "failed_samples": failures,
+                "synthesis_requests": requests,
+                "cache_hits": cache_hits,
+            }
+        )
+        if not durations:
+            return finish(base_speed, "all_pilot_samples_failed")
+        try:
+            calibration = compute_calibrated_speed(durations, sample_windows, params)
+        except ValueError as exc:
+            stats["error"] = str(exc)
+            return finish(base_speed, "calibration_failed")
+        stats.update(
+            {
+                "calibrated_speed": calibration.calibrated_speed,
+                "calibrated_base_speed": calibration.calibrated_speed,
+                "raw_speed": calibration.raw_speed,
+                "median_occupancy": calibration.median_occupancy,
+                "trimmed_total_occupancy": calibration.trimmed_total_occupancy,
+                "estimator": calibration.estimator,
+                "clamped": calibration.clamped,
+                "sample_ratios": calibration.sample_ratios,
+                "sample_count": calibration.sample_count,
+            }
+        )
+        stats["wall_seconds"] = round(time.perf_counter() - started, 4)
+        return calibration.calibrated_speed, stats
+
+    @staticmethod
+    def _schedule_result_stats(result: GlobalScheduleResult) -> dict[str, Any]:
+        return {
+            "feasible": result.feasible,
+            "iterations": result.iterations,
+            "solve_ms": result.solve_ms,
+            "objective_value": result.objective_value,
+            "max_constraint_violation_ms": result.max_constraint_violation_ms,
+            "minimum_required_timeline_end_ms": result.minimum_required_timeline_end_ms,
+            "timeline_end_ms": result.timeline_end_ms,
+            "infeasible_reason": result.infeasible_reason,
+        }
+
+    def _solve_global_pass_a(
+        self,
+        groups: list[_PhraseGroup],
+        gaps: list[int],
+        timeline_end: int,
+        *,
+        hard_rates: list[float],
+        soft_rates: list[Optional[float]],
+    ) -> GlobalScheduleResult:
+        inputs = [
+            ScheduleGroupInput(
+                group_id=grp.group_id,
+                source_start_ms=grp.start_ms,
+                source_end_ms=grp.end_ms,
+                base_duration_ms=grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms,
+                min_gap_after_ms=gaps[index],
+                min_rate=self.config.global_qp_min_rate,
+                max_rate=hard_rates[index],
+                soft_max_rate=soft_rates[index],
+            )
+            for index, grp in enumerate(groups)
+        ]
+        params = GlobalScheduleParams(
+            min_rate=self.config.global_qp_min_rate,
+            max_rate=self.config.max_speed,
+            soft_max_rate=self.config.global_qp_soft_max_rate,
+            w_soft_speed=self.config.global_qp_w_soft_speed,
+            w_soft_speed_l1=self.config.global_qp_w_soft_speed_l1,
+            smooth_pause_decay_ms=self.config.global_qp_smooth_pause_decay_ms,
+            timeline_end_ms=timeline_end,
+            enforce_timeline_end=True,
+        )
+        return solve_global_schedule(inputs, params)
+
+    def _run_global_qp(
+        self,
+        groups: list[_PhraseGroup],
+        work: Path,
+        effective_base_speed: float,
+        *,
+        base_synthesis_requests: int,
+        base_cache_hits: int,
+        pilot_stats: dict[str, Any],
+    ) -> tuple[list[str], dict[str, Any]]:
+        started = time.perf_counter()
+        warnings: list[str] = []
+        count = len(groups)
+        if count == 0:
+            pilot_requests = int(pilot_stats.get("synthesis_requests", 0))
+            actual_uncached = base_synthesis_requests + pilot_requests
+            return warnings, {
+                "enabled": True,
+                "pass_a": {},
+                "soft_max_rate": self.config.global_qp_soft_max_rate,
+                "hard_max_rate": self.config.max_speed,
+                "w_soft_speed_l1": self.config.global_qp_w_soft_speed_l1,
+                "smooth_pause_decay_ms": (
+                    self.config.global_qp_smooth_pause_decay_ms
+                ),
+                "perceptual_bounds_stats": {
+                    "enabled": self.config.global_qp_soft_max_rate is not None,
+                    "base_speed": effective_base_speed,
+                    "hard_capped_by_abs_count": 0,
+                    "hard_capped_by_cps_count": 0,
+                    "soft_capped_by_abs_count": 0,
+                    "soft_capped_by_cps_count": 0,
+                    "perceptual_hard_cap_relaxed": False,
+                    "max_fitted_cps": 0.0,
+                    "p95_fitted_cps": 0.0,
+                    "max_absolute_provider_speed": 0.0,
+                },
+                "perceptual_hard_cap_relaxed": False,
+                "rate_gain_beta": 0.97,
+                "rate_gain_beta_source": "prior",
+                "native_only_count": 0,
+                "native_plus_atempo_count": 0,
+                "atempo_only_count": 0,
+                "groups_above_soft_max_rate": {"count": 0, "groups": []},
+                "overrun_review_items": [],
+                "native_resynthesis": {},
+                "pass_b": {},
+                "native_slow_plus_atempo_count": 0,
+                "base_synthesis_requests": base_synthesis_requests,
+                "base_cache_hits": base_cache_hits,
+                "pilot_requests": pilot_requests,
+                "pilot_candidates": int(pilot_stats.get("candidates", 0)),
+                "native_candidates": 0,
+                "second_pass_tts_requests": 0,
+                "logical_tts_requests": int(pilot_stats.get("candidates", 0)),
+                "actual_uncached_http_requests": actual_uncached,
+                "total_tts_requests": actual_uncached,
+                "wall_seconds": round(time.perf_counter() - started, 4),
+            }
+
+        gaps = [self._group_gap_ms(groups, index) for index in range(count)]
+        gaps[-1] = 0
+        timeline_end = max(grp.end_ms for grp in groups)
+
+        base_durations = [
+            int(grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms)
+            for grp in groups
+        ]
+        spoken_units = [_spoken_units(grp.tts_text) for grp in groups]
+        perceptual_bounds = compute_perceptual_rate_bounds(
+            base_durations,
+            spoken_units,
+            gaps,
+            timeline_end,
+            base_speed=effective_base_speed,
+            min_rate=self.config.global_qp_min_rate,
+            max_speed=self.config.max_speed,
+            soft_max_rate=self.config.global_qp_soft_max_rate,
+            abs_soft_speed=self.config.global_qp_abs_soft_speed,
+            abs_hard_speed=self.config.global_qp_abs_hard_speed,
+            soft_max_cps=self.config.global_qp_soft_max_cps,
+            hard_max_cps=self.config.global_qp_hard_max_cps,
+        )
+        hard_rates = perceptual_bounds.hard_rates
+        soft_rates = perceptual_bounds.soft_rates
+        perceptual_stats = dict(perceptual_bounds.stats)
+
+        pass_a = self._solve_global_pass_a(
+            groups,
+            gaps,
+            timeline_end,
+            hard_rates=hard_rates,
+            soft_rates=soft_rates,
+        )
+        if not pass_a.feasible:
+            raise ValueError(f"global_qp Pass A infeasible: {pass_a.infeasible_reason}")
+
+        for grp in groups:
+            grp.native_speed_factor = 1.0
+            grp.coverage_fill_rate = 1.0
+
+        base_durations_by_id = {
+            grp.group_id: int(
+                grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+            )
+            for grp in groups
+        }
+        pilot_samples = [
+            sample
+            for sample in (pilot_stats.get("samples") or [])
+            if isinstance(sample, dict)
+        ]
+        probe_speed = float(pilot_stats.get("probe_speed", 1.0) or 1.0)
+        rate_gain_beta, rate_gain_beta_source = estimate_provider_rate_gain_beta(
+            pilot_samples,
+            base_durations_by_id,
+            base_speed=effective_base_speed,
+            probe_speed=probe_speed,
+        )
+
+        native_started = time.perf_counter()
+        supports_request_speed = bool(getattr(self.synthesizer, "supports_request_speed", False))
+        native_enabled = bool(
+            self.config.native_rate_resynthesis
+            and self.config.fit_mode == "tempo"
+            and supports_request_speed
+        )
+        native_skip_reason: Optional[str] = None
+        if not self.config.native_rate_resynthesis:
+            native_skip_reason = "disabled"
+        elif self.config.fit_mode != "tempo":
+            native_skip_reason = "fit_mode_not_tempo"
+        elif not supports_request_speed:
+            native_skip_reason = "provider_does_not_support_request_speed"
+
+        candidates: list[tuple[int, float, float, str]] = []
+        skipped_deadzone = 0
+        skipped_same_speed = 0
+        if native_enabled:
+            for index, scheduled in enumerate(pass_a.groups):
+                target_rate = float(scheduled.target_rate)
+                if abs(target_rate - 1.0) < self.config.global_qp_native_deadzone:
+                    skipped_deadzone += 1
+                    continue
+                compensated_mult = (
+                    target_rate ** (1.0 / rate_gain_beta)
+                    if target_rate > 0.0
+                    else target_rate
+                )
+                request_speed = round(effective_base_speed * compensated_mult, 2)
+                if abs(request_speed - effective_base_speed) < 0.01:
+                    skipped_same_speed += 1
+                    continue
+                direction = "speedup" if target_rate > 1.0 else "slowdown"
+                candidates.append((index, request_speed, target_rate, direction))
+
+        accepted_speedup = 0
+        accepted_slowdown = 0
+        fallback_count = 0
+        synthesis_requests = 0
+        cache_hits = 0
+        native_details: list[dict[str, Any]] = []
+        if native_enabled and candidates:
+            raw_results = self._synthesize_at_speeds(
+                groups,
+                work,
+                [(index, request_speed) for index, request_speed, _rate, _direction in candidates],
+            )
+            by_index = {
+                index: (request_speed, replacement, error)
+                for index, request_speed, replacement, error in raw_results
+            }
+            for index, request_speed, target_rate, direction in candidates:
+                original = groups[index]
+                initial = original.initial_trimmed_duration_ms or original.trimmed_duration_ms
+                compensated_mult = (
+                    target_rate ** (1.0 / rate_gain_beta)
+                    if target_rate > 0.0
+                    else target_rate
+                )
+                detail: dict[str, Any] = {
+                    "group_id": original.group_id,
+                    "direction": direction,
+                    "request_speed": request_speed,
+                    "uncompensated_request_speed": round(
+                        effective_base_speed * target_rate, 2
+                    ),
+                    "compensated_mult": round(compensated_mult, 6),
+                    "target_rate": round(target_rate, 4),
+                    "initial_duration_ms": initial,
+                    "hard_rate": round(hard_rates[index], 6),
+                    "rate_gain_beta": round(rate_gain_beta, 4),
+                }
+                _speed, replacement, error = by_index[index]
+                if error is not None or replacement is None:
+                    fallback_count += 1
+                    synthesis_requests += 1
+                    detail.update({"accepted": False, "reason": str(error)})
+                    native_details.append(detail)
+                    continue
+                if replacement.raw_cache_hit:
+                    cache_hits += 1
+                else:
+                    synthesis_requests += 1
+                detail["raw_cache_hit"] = bool(replacement.raw_cache_hit)
+                detail["trimmed_duration_ms"] = int(replacement.trimmed_duration_ms)
+                accepted = False
+                reason: Optional[str] = None
+                if direction == "speedup":
+                    min_allowed = _minimum_fitted_duration_ms(
+                        initial, hard_rates[index]
+                    )
+                    if not (
+                        replacement.trimmed_duration_ms > 0
+                        and Fraction(replacement.trimmed_duration_ms)
+                        < Fraction(initial) * Fraction(97, 100)
+                    ):
+                        reason = "native audio did not shorten by more than 3 percent"
+                    elif replacement.trimmed_duration_ms < min_allowed:
+                        reason = "native audio exceeds the measured hard speed limit"
+                    else:
+                        replacement.initial_trimmed_duration_ms = initial
+                        replacement.native_speed_factor = round(
+                            initial / replacement.trimmed_duration_ms, 4
+                        )
+                        replacement.coverage_fill_rate = 1.0
+                        groups[index] = replacement
+                        accepted = True
+                        accepted_speedup += 1
+                else:
+                    upper_bound = (
+                        Fraction(initial)
+                        / Fraction(str(self.config.global_qp_min_rate))
+                        * Fraction(103, 100)
+                    )
+                    lower_bound = Fraction(initial) * Fraction(103, 100)
+                    if Fraction(replacement.trimmed_duration_ms) <= lower_bound:
+                        reason = "native audio did not slow by more than 3 percent"
+                    elif Fraction(replacement.trimmed_duration_ms) > upper_bound:
+                        reason = "native slowdown exceeds the global_qp_min_rate upper bound"
+                    else:
+                        replacement.initial_trimmed_duration_ms = initial
+                        replacement.native_speed_factor = 1.0
+                        replacement.coverage_fill_rate = round(
+                            initial / replacement.trimmed_duration_ms, 4
+                        )
+                        groups[index] = replacement
+                        accepted = True
+                        accepted_slowdown += 1
+                if accepted:
+                    detail["accepted"] = True
+                    detail["effective_ratio"] = round(
+                        initial / replacement.trimmed_duration_ms, 4
+                    )
+                else:
+                    fallback_count += 1
+                    groups[index] = original
+                    original.native_speed_factor = 1.0
+                    original.coverage_fill_rate = 1.0
+                    detail.update({"accepted": False, "reason": reason})
+                native_details.append(detail)
+        native_details.sort(key=lambda item: int(item["group_id"]))
+        native_stats: dict[str, Any] = {
+            "enabled": native_enabled,
+            "skipped_reason": native_skip_reason,
+            "candidates": len(candidates),
+            "skipped_deadzone": skipped_deadzone,
+            "skipped_same_speed": skipped_same_speed,
+            "accepted": accepted_speedup + accepted_slowdown,
+            "accepted_speedup": accepted_speedup,
+            "accepted_slowdown": accepted_slowdown,
+            "fallback": fallback_count,
+            "fallback_to_base": fallback_count,
+            "synthesis_requests": synthesis_requests,
+            "cache_hits": cache_hits,
+            "wall_seconds": round(time.perf_counter() - native_started, 4),
+            "groups": native_details,
+        }
+
+        def build_pass_b_inputs(allow_emergency_compression: bool) -> list[ScheduleGroupInput]:
+            inputs: list[ScheduleGroupInput] = []
+            for index, grp in enumerate(groups):
+                initial = grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+                trimmed = grp.trimmed_duration_ms
+                prior_ratio = initial / trimmed
+                hard_i = float(hard_rates[index])
+                soft_i = soft_rates[index]
+                raw_max_rate = max(1.0, hard_i / prior_ratio)
+                natively_slowed = grp.coverage_fill_rate < 1.0 - 1e-9
+                max_rate_i = (
+                    1.0
+                    if natively_slowed and not allow_emergency_compression
+                    else raw_max_rate
+                )
+                required_min = _minimum_fitted_duration_ms(initial, hard_i)
+                candidate_rate = max_rate_i
+                guard = 0
+                while (
+                    _minimum_fitted_duration_ms(trimmed, candidate_rate) < required_min
+                    and candidate_rate > 1.0
+                    and guard < 10000
+                ):
+                    candidate_rate = math.nextafter(candidate_rate, 0.0)
+                    guard += 1
+                if _minimum_fitted_duration_ms(trimmed, candidate_rate) < required_min:
+                    raise ValueError(
+                        f"group {grp.group_id} cannot satisfy the combined hard speed limit"
+                    )
+                soft_max_rate_i: Optional[float] = None
+                if soft_i is not None:
+                    soft_max_rate_i = max(
+                        1.0,
+                        min(candidate_rate, soft_i / prior_ratio),
+                    )
+                inputs.append(
+                    ScheduleGroupInput(
+                        group_id=grp.group_id,
+                        source_start_ms=grp.start_ms,
+                        source_end_ms=grp.end_ms,
+                        base_duration_ms=trimmed,
+                        min_gap_after_ms=gaps[index],
+                        min_rate=1.0,
+                        max_rate=candidate_rate,
+                        soft_max_rate=soft_max_rate_i,
+                    )
+                )
+            return inputs
+
+        def solve_pass_b(inputs: list[ScheduleGroupInput]) -> GlobalScheduleResult:
+            minimum_required = sum(
+                _minimum_fitted_duration_ms(
+                    item.base_duration_ms,
+                    self.config.max_speed if item.max_rate is None else item.max_rate,
+                )
+                for item in inputs
+            ) + sum(gaps[:-1])
+            slack = max(0, timeline_end - minimum_required)
+            tail_rounding_margin = min(40, slack)
+            params_b = GlobalScheduleParams(
+                min_rate=1.0,
+                max_rate=self.config.max_speed,
+                soft_max_rate=self.config.global_qp_soft_max_rate,
+                w_soft_speed=self.config.global_qp_w_soft_speed,
+                w_soft_speed_l1=self.config.global_qp_w_soft_speed_l1,
+                smooth_pause_decay_ms=self.config.global_qp_smooth_pause_decay_ms,
+                timeline_end_ms=timeline_end - tail_rounding_margin,
+                enforce_timeline_end=True,
+            )
+            return solve_global_schedule(inputs, params_b)
+
+        pass_b_inputs = build_pass_b_inputs(False)
+        pass_b = solve_pass_b(pass_b_inputs)
+        pinned_native_slow_feasible = pass_b.feasible
+        emergency_compression_used = False
+        if not pass_b.feasible:
+            pass_b_inputs = build_pass_b_inputs(True)
+            pass_b = solve_pass_b(pass_b_inputs)
+            emergency_compression_used = True
+            if not pass_b.feasible:
+                raise ValueError(f"global_qp Pass B infeasible: {pass_b.infeasible_reason}")
+
+        tail_required = [0] * (count + 1)
+        for index in range(count - 1, -1, -1):
+            grp = groups[index]
+            initial = grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+            tail_required[index] = (
+                _minimum_fitted_duration_ms(initial, hard_rates[index])
+                + gaps[index]
+                + tail_required[index + 1]
+            )
+
+        actual_cursor = 0
+        for index, grp in enumerate(groups):
+            scheduled = pass_b.groups[index]
+            initial = grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+            trimmed = grp.trimmed_duration_ms
+            hard_i = float(hard_rates[index])
+            minimum_ms = _minimum_fitted_duration_ms(initial, hard_i)
+            actual_start = max(int(scheduled.start_ms), actual_cursor)
+            remaining_after = gaps[index] + tail_required[index + 1]
+            available = timeline_end - actual_start - remaining_after
+            if available < minimum_ms:
+                raise ValueError(
+                    f"group {grp.group_id} cannot fit the final timeline at the hard speed "
+                    f"limit {hard_i:.2f}x without truncation"
+                )
+            desired = int(scheduled.target_duration_ms)
+            tail_budget = available
+            if tail_budget < minimum_ms:
+                raise ValueError(
+                    f"group {grp.group_id} tail budget {tail_budget} ms is below the hard "
+                    f"minimum {minimum_ms} ms"
+                )
+            if index + 1 < count:
+                next_floor_end = (
+                    int(pass_b.groups[index + 1].start_ms) - gaps[index]
+                )
+            else:
+                next_floor_end = timeline_end
+            physical_hard_end = min(
+                actual_start + available,
+                max(actual_start + desired, next_floor_end),
+            )
+            plan_speed = float(trimmed) / float(max(1, desired))
+            plan = _GroupPlan(
+                start_ms=actual_start,
+                speed=plan_speed,
+                gap_ms=gaps[index],
+                natural_end_ms=actual_start + desired,
+                hard_end_ms=physical_hard_end,
+                borrowed_early_ms=0,
+                borrowed_push_ms=0,
+                effective_push_ms=0,
+            )
+            skip_atempo_for_native = (
+                grp.native_speed_factor > 1.0
+                and 1.0 <= plan_speed <= 1.02
+                and actual_start + trimmed <= physical_hard_end
+                and minimum_ms <= trimmed <= tail_budget
+            )
+            if skip_atempo_for_native:
+                grp.fitted_path = grp.trimmed_path
+                grp.fitted_duration_ms = trimmed
+                grp.atempo_factor = 1.0
+            else:
+                try:
+                    grp.fitted_path, grp.fitted_duration_ms, grp.atempo_factor = (
+                        self._fit_group_audio(
+                            grp,
+                            plan,
+                            work,
+                            tail_budget,
+                            minimum_ms=minimum_ms,
+                        )
+                    )
+                except ValueError as fit_error:
+                    # FFmpeg's atempo output length is not strictly monotonic for
+                    # sub-percent changes.  If the unchanged trimmed audio already
+                    # satisfies the hard speed cap and the physical tail budget,
+                    # keeping it is lossless and preserves every constraint.
+                    if minimum_ms <= grp.trimmed_duration_ms <= tail_budget:
+                        grp.fitted_path = grp.trimmed_path
+                        grp.fitted_duration_ms = grp.trimmed_duration_ms
+                        grp.atempo_factor = 1.0
+                    else:
+                        raise fit_error
+            if grp.fitted_duration_ms < minimum_ms:
+                raise RuntimeError(
+                    f"group {grp.group_id} fitted duration violates the hard speed limit"
+                )
+            if grp.fitted_duration_ms > tail_budget:
+                raise RuntimeError(
+                    f"group {grp.group_id} fitted duration exceeds its tail budget"
+                )
+            if Fraction(initial, grp.fitted_duration_ms) > Fraction(str(hard_i)):
+                raise RuntimeError(
+                    f"group {grp.group_id} effective speed exceeds the hard speed limit"
+                )
+
+            grp.placed_start_ms = actual_start
+            grp.borrowed_early_ms = max(0, grp.start_ms - actual_start)
+            grp.actual_start_ms = actual_start
+            grp.actual_end_ms = actual_start + grp.fitted_duration_ms
+            actual_cursor = grp.actual_end_ms + gaps[index]
+            grp.speed_factor = grp.atempo_factor
+            grp.initial_trimmed_duration_ms = initial
+            grp.effective_speed_factor = round(
+                initial / max(1, grp.fitted_duration_ms), 4
+            )
+            methods: list[str] = []
+            if grp.coverage_fill_rate < 1.0 - 1e-9:
+                methods.append("native_slow")
+            elif grp.native_speed_factor > 1.0:
+                methods.append("native_rate")
+            if grp.atempo_factor > 1.0 + 1e-9:
+                methods.append("atempo")
+            grp.speed_method = "+".join(methods) or "none"
+            grp.borrowed_push_ms = max(0, grp.actual_end_ms - grp.end_ms)
+
+            overflow_ms = grp.actual_end_ms - grp.end_ms
+            if overflow_ms > max(80, self.config.max_shift_ms):
+                warn_msg = (
+                    f"group {grp.group_id} (segments {grp.segments[0].index}-"
+                    f"{grp.segments[-1].index}) exceeds nominal window by {overflow_ms} ms"
+                )
+                grp.warning = warn_msg
+                warnings.append(warn_msg)
+            else:
+                grp.warning = None
+            self._assign_segment_timings(grp)
+
+        all_segs = [seg for grp in groups for seg in grp.segments]
+        for idx in range(len(all_segs) - 1):
+            current = all_segs[idx]
+            following = all_segs[idx + 1]
+            start_1 = current.dubbed_start_ms
+            start_2 = following.dubbed_start_ms
+            if current.dubbed_end_ms > start_2:
+                if start_2 - _DISPLAY_GAP_MS > start_1:
+                    current.dubbed_end_ms = start_2 - _DISPLAY_GAP_MS
+                elif start_2 > start_1:
+                    current.dubbed_end_ms = start_2
+            elif (
+                current.dubbed_end_ms > start_2 - _DISPLAY_GAP_MS
+                and start_2 - _DISPLAY_GAP_MS >= start_1 + _MIN_DISPLAY_CUE_MS
+            ):
+                current.dubbed_end_ms = start_2 - _DISPLAY_GAP_MS
+
+        native_slow_plus_atempo_count = sum(
+            1
+            for grp in groups
+            if grp.coverage_fill_rate < 1.0 - 1e-9 and grp.atempo_factor > 1.0 + 1e-9
+        )
+        native_only_count = 0
+        native_plus_atempo_count = 0
+        atempo_only_count = 0
+        fitted_cps_values: list[float] = []
+        absolute_provider_speeds: list[float] = []
+        for grp in groups:
+            native_used = (
+                grp.native_speed_factor > 1.0
+                or grp.coverage_fill_rate < 1.0 - 1e-9
+            )
+            atempo_used = grp.atempo_factor > 1.0 + 1e-9
+            if native_used and atempo_used:
+                native_plus_atempo_count += 1
+            elif native_used:
+                native_only_count += 1
+            elif atempo_used:
+                atempo_only_count += 1
+            units = _spoken_units(grp.tts_text)
+            fitted_ms = max(1, int(grp.fitted_duration_ms))
+            fitted_cps_values.append(units / (fitted_ms / 1000.0))
+            initial = int(
+                grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+            )
+            absolute_provider_speeds.append(
+                effective_base_speed * initial / fitted_ms
+            )
+        max_fitted_cps = (
+            round(max(fitted_cps_values), 4) if fitted_cps_values else 0.0
+        )
+        p95_fitted_cps = (
+            round(
+                float(
+                    np.percentile(
+                        np.asarray(fitted_cps_values, dtype=np.float64), 95
+                    )
+                ),
+                4,
+            )
+            if fitted_cps_values
+            else 0.0
+        )
+        max_absolute_provider_speed = (
+            round(max(absolute_provider_speeds), 4)
+            if absolute_provider_speeds
+            else 0.0
+        )
+        perceptual_stats.update(
+            {
+                "max_fitted_cps": max_fitted_cps,
+                "p95_fitted_cps": p95_fitted_cps,
+                "max_absolute_provider_speed": max_absolute_provider_speed,
+            }
+        )
+        pass_b_stats = self._schedule_result_stats(pass_b)
+        pass_b_stats.update(
+            {
+                "timeline_end_ms": timeline_end,
+                "tail_rounding_margin_ms": int(
+                    timeline_end - (pass_b.timeline_end_ms or timeline_end)
+                ),
+                "pinned_native_slow_feasible": pinned_native_slow_feasible,
+                "emergency_compression_used": emergency_compression_used,
+            }
+        )
+        pilot_requests = int(pilot_stats.get("synthesis_requests", 0))
+        pilot_candidates = int(pilot_stats.get("candidates", 0))
+        native_candidates = int(native_stats.get("candidates", 0))
+        soft_max_rate = self.config.global_qp_soft_max_rate
+        groups_above_soft: list[dict[str, Any]] = []
+        if soft_max_rate is not None:
+            for grp in groups:
+                effective_speed = grp.initial_trimmed_duration_ms / max(
+                    1, grp.fitted_duration_ms
+                )
+                if effective_speed > soft_max_rate + 1e-9:
+                    groups_above_soft.append(
+                        {
+                            "group_id": grp.group_id,
+                            "effective_speed_factor": round(effective_speed, 4),
+                            "speed_method": grp.speed_method,
+                            "overrun_ms": max(0, grp.actual_end_ms - grp.end_ms),
+                        }
+                    )
+        overrun_review_items: list[dict[str, Any]] = []
+        review_threshold_ms = max(80, self.config.max_shift_ms)
+        for grp in groups:
+            overflow_ms = grp.actual_end_ms - grp.end_ms
+            if overflow_ms <= review_threshold_ms:
+                continue
+            source_text = " ".join(
+                str(getattr(segment, "source_text", "") or "").strip()
+                for segment in grp.segments
+                if str(getattr(segment, "source_text", "") or "").strip()
+            )
+            overrun_review_items.append(
+                {
+                    "group_id": grp.group_id,
+                    "source_start_ms": grp.start_ms,
+                    "source_end_ms": grp.end_ms,
+                    "actual_start_ms": grp.actual_start_ms,
+                    "actual_end_ms": grp.actual_end_ms,
+                    "overrun_ms": overflow_ms,
+                    "effective_speed_factor": grp.effective_speed_factor,
+                    "source_text": source_text,
+                    "tts_text": grp.tts_text,
+                }
+            )
+        actual_uncached = base_synthesis_requests + pilot_requests + synthesis_requests
+        logical_requests = count + pilot_candidates + native_candidates
+        global_stats: dict[str, Any] = {
+            "enabled": True,
+            "pass_a": self._schedule_result_stats(pass_a),
+            "soft_max_rate": soft_max_rate,
+            "hard_max_rate": self.config.max_speed,
+            "w_soft_speed_l1": self.config.global_qp_w_soft_speed_l1,
+            "smooth_pause_decay_ms": self.config.global_qp_smooth_pause_decay_ms,
+            "perceptual_bounds_stats": perceptual_stats,
+            "perceptual_hard_cap_relaxed": bool(
+                perceptual_stats.get("perceptual_hard_cap_relaxed", False)
+            ),
+            "rate_gain_beta": round(rate_gain_beta, 4),
+            "rate_gain_beta_source": rate_gain_beta_source,
+            "native_only_count": native_only_count,
+            "native_plus_atempo_count": native_plus_atempo_count,
+            "atempo_only_count": atempo_only_count,
+            "groups_above_soft_max_rate": {
+                "count": len(groups_above_soft),
+                "groups": groups_above_soft,
+            },
+            "overrun_review_items": overrun_review_items,
+            "native_resynthesis": native_stats,
+            "pass_b": pass_b_stats,
+            "native_slow_plus_atempo_count": native_slow_plus_atempo_count,
+            "base_synthesis_requests": base_synthesis_requests,
+            "base_cache_hits": base_cache_hits,
+            "pilot_requests": pilot_requests,
+            "pilot_candidates": pilot_candidates,
+            "native_candidates": native_candidates,
+            "second_pass_tts_requests": synthesis_requests,
+            "logical_tts_requests": logical_requests,
+            "actual_uncached_http_requests": actual_uncached,
+            "total_tts_requests": actual_uncached,
+            "wall_seconds": round(time.perf_counter() - started, 4),
+        }
+        return warnings, global_stats
+
     def _fit_group_audio(
-        self, grp: _PhraseGroup, plan: _GroupPlan, work: Path, tail_budget_ms: Optional[int],
+        self,
+        grp: _PhraseGroup,
+        plan: _GroupPlan,
+        work: Path,
+        tail_budget_ms: Optional[int],
+        *,
+        minimum_ms: Optional[int] = None,
     ) -> tuple[str, int, float]:
         """Fit using measured durations; neither native rate nor frame rounding may exceed the cap."""
         baseline_ms = grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
-        minimum_ms = _minimum_fitted_duration_ms(baseline_ms, self.config.max_speed)
-        if grp.trimmed_duration_ms < minimum_ms or (tail_budget_ms is not None and minimum_ms > tail_budget_ms):
+        config_minimum_ms = _minimum_fitted_duration_ms(
+            baseline_ms, self.config.max_speed
+        )
+        required_minimum_ms = (
+            config_minimum_ms
+            if minimum_ms is None
+            else max(config_minimum_ms, int(minimum_ms))
+        )
+        if grp.trimmed_duration_ms < required_minimum_ms or (
+            tail_budget_ms is not None and required_minimum_ms > tail_budget_ms
+        ):
             raise ValueError(
                 f"group {grp.group_id} cannot fit the final timeline at the hard speed limit "
                 f"{self.config.max_speed:.2f}x without truncation"
             )
-        max_atempo = math.floor(grp.trimmed_duration_ms / max(1, minimum_ms) * 10000) / 10000
+        max_atempo = (
+            math.floor(
+                grp.trimmed_duration_ms / max(1, required_minimum_ms) * 10000
+            )
+            / 10000
+        )
         speed = max(1.0, min(max_atempo, math.floor(plan.speed * 10000) / 10000))
         deadzone_fits = plan.start_ms + grp.trimmed_duration_ms <= plan.hard_end_ms
         if self.config.fit_mode == "none" or (abs(speed - 1.0) < 0.015 and deadzone_fits):
@@ -751,12 +1976,22 @@ class DubbingPipeline:
                 fitted_path = str(work / f"fit_{grp.group_id:04d}_{fit_hash}.wav")
                 change_tempo(grp.trimmed_path, fitted_path, speed)
             measured_ms = get_audio_duration_ms(fitted_path)
-            if measured_ms >= minimum_ms and (tail_budget_ms is None or measured_ms <= tail_budget_ms):
+            if measured_ms >= required_minimum_ms and (
+                tail_budget_ms is None or measured_ms <= tail_budget_ms
+            ):
                 return fitted_path, measured_ms, speed
             if speed == 1.0:
                 break
-            if measured_ms < minimum_ms:
-                corrected = math.floor(speed * measured_ms / max(1, minimum_ms) * 10000) / 10000
+            if measured_ms < required_minimum_ms:
+                corrected = (
+                    math.floor(
+                        speed
+                        * measured_ms
+                        / max(1, required_minimum_ms)
+                        * 10000
+                    )
+                    / 10000
+                )
             else:
                 assert tail_budget_ms is not None
                 corrected = math.ceil(speed * measured_ms / max(1, tail_budget_ms) * 10000) / 10000
@@ -766,7 +2001,7 @@ class DubbingPipeline:
             speed = corrected
 
         # The unchanged native/original audio is a safe fallback when no tail budget is at risk.
-        if tail_budget_ms is None and grp.trimmed_duration_ms >= minimum_ms:
+        if tail_budget_ms is None and grp.trimmed_duration_ms >= required_minimum_ms:
             return grp.trimmed_path, grp.trimmed_duration_ms, 1.0
         raise ValueError(
             f"group {grp.group_id} cannot fit the final timeline at the hard speed limit "
@@ -1346,6 +2581,10 @@ class DubbingPipeline:
         display_cue_count: Optional[int] = None,
         display_timing_sources: Optional[dict[str, int]] = None,
         native_stats: Optional[dict[str, Any]] = None,
+        effective_base_speed: Optional[float] = None,
+        pilot_stats: Optional[dict[str, Any]] = None,
+        global_stats: Optional[dict[str, Any]] = None,
+        pause_aware_stats: Optional[dict[str, Any]] = None,
     ) -> None:
         payload = {
             "provider": self.config.provider,
@@ -1425,4 +2664,54 @@ class DubbingPipeline:
                 for seg in segments
             ],
         }
+        if pause_aware_stats:
+            payload["pause_aware_stats"] = pause_aware_stats
+        if self.config.scheduler == "global_qp":
+            payload["scheduler"] = self.config.scheduler
+            payload["effective_base_speed"] = (
+                effective_base_speed
+                if effective_base_speed is not None
+                else float(self.config.speed)
+            )
+            payload["pilot_calibration_stats"] = pilot_stats or {}
+            qp_payload = dict(global_stats or {})
+            qp_payload.setdefault("soft_max_rate", self.config.global_qp_soft_max_rate)
+            qp_payload.setdefault("hard_max_rate", self.config.max_speed)
+            qp_payload.setdefault(
+                "groups_above_soft_max_rate", {"count": 0, "groups": []}
+            )
+            if "overrun_review_items" not in qp_payload:
+                review_items: list[dict[str, Any]] = []
+                review_threshold_ms = max(80, self.config.max_shift_ms)
+                for grp in groups:
+                    overflow_ms = grp.actual_end_ms - grp.end_ms
+                    if overflow_ms <= review_threshold_ms:
+                        continue
+                    source_text = " ".join(
+                        str(getattr(segment, "source_text", "") or "").strip()
+                        for segment in grp.segments
+                        if str(getattr(segment, "source_text", "") or "").strip()
+                    )
+                    review_items.append(
+                        {
+                            "group_id": grp.group_id,
+                            "source_start_ms": grp.start_ms,
+                            "source_end_ms": grp.end_ms,
+                            "actual_start_ms": grp.actual_start_ms,
+                            "actual_end_ms": grp.actual_end_ms,
+                            "overrun_ms": overflow_ms,
+                            "effective_speed_factor": grp.effective_speed_factor,
+                            "source_text": source_text,
+                            "tts_text": grp.tts_text,
+                        }
+                    )
+                qp_payload["overrun_review_items"] = review_items
+            payload["global_qp_stats"] = qp_payload
+            for group_payload, grp in zip(payload["groups"], groups):
+                group_payload["coverage_fill_rate"] = round(grp.coverage_fill_rate, 4)
+            for segment_payload, seg in zip(payload["segments"], segments):
+                group_payload = groups[seg.group_id - 1]
+                segment_payload["coverage_fill_rate"] = round(
+                    group_payload.coverage_fill_rate, 4
+                )
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

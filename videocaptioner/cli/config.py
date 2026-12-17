@@ -169,6 +169,26 @@ DEFAULTS: Dict[str, Any] = {
         "fit_mode": "tempo",
         "max_speed": 1.20,
         "native_rate_resynthesis": True,
+        "scheduler": "legacy",
+        "global_qp_min_rate": 1.0,
+        "global_qp_soft_max_rate": None,
+        "global_qp_w_soft_speed": 250.0,
+        "global_qp_w_soft_speed_l1": 12.0,
+        "global_qp_abs_soft_speed": 1.28,
+        "global_qp_abs_hard_speed": 1.40,
+        "global_qp_soft_max_cps": 6.8,
+        "global_qp_hard_max_cps": 8.0,
+        "global_qp_smooth_pause_decay_ms": 1000.0,
+        "global_qp_native_deadzone": 0.12,
+        "pilot_speed_calibration": False,
+        "pilot_sample_size": 20,
+        "pilot_target_occupancy": 0.88,
+        "pilot_min_speed": 0.92,
+        "pilot_max_speed": 1.12,
+        "pause_aware_grouping": False,
+        "pause_vad_model_path": "",
+        "pause_silence_break_ms": 380,
+        "source_audio_path": "",
         "max_early_borrow_ms": 450,
         "max_lookahead_push_ms": 650,
         "target_padding_ms": 80,
@@ -379,6 +399,8 @@ def _write_toml(f, data: dict, parent_key: str = "") -> None:
 
 def _toml_value(value: Any) -> str:
     """Convert a Python value to TOML representation."""
+    if value is None:
+        return '""'
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):

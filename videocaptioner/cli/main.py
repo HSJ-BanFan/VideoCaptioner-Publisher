@@ -334,6 +334,51 @@ def _build_dub_parser(subparsers) -> None:
     tts.add_argument("--speak", dest="text_track", choices=["auto", "first", "second"], help="Subtitle line to speak for bilingual subtitles")
     p.add_argument("--text-track", dest="text_track", choices=["auto", "first", "second", "source", "target", "original", "translated"], help=argparse.SUPPRESS)
     tts.add_argument("--timing", choices=["balanced", "strict", "natural", "none"], help="Timing strategy")
+    tts.add_argument("--scheduler", choices=["legacy", "global_qp"], help="Timing scheduler (default: legacy)")
+    pilot_group = tts.add_mutually_exclusive_group()
+    pilot_group.add_argument(
+        "--pilot-speed-calibration",
+        dest="pilot_speed_calibration",
+        action="store_true",
+        help="Calibrate base TTS speed from a deterministic pilot sample",
+    )
+    pilot_group.add_argument(
+        "--no-pilot-speed-calibration",
+        dest="pilot_speed_calibration",
+        action="store_false",
+        help="Disable pilot base-speed calibration",
+    )
+    p.set_defaults(pilot_speed_calibration=None)
+    pause_group = tts.add_mutually_exclusive_group()
+    pause_group.add_argument(
+        "--pause-aware-grouping",
+        dest="pause_aware_grouping",
+        action="store_true",
+        help="Refine source silence and barrier phrase groups using acoustic pauses",
+    )
+    pause_group.add_argument(
+        "--no-pause-aware-grouping",
+        dest="pause_aware_grouping",
+        action="store_false",
+        help="Disable pause-aware source timing and grouping",
+    )
+    p.set_defaults(pause_aware_grouping=None)
+    tts.add_argument(
+        "--pause-vad-model",
+        metavar="FILE",
+        help="Optional Silero VAD ONNX model for pause-aware timing",
+    )
+    tts.add_argument(
+        "--source-audio",
+        metavar="FILE",
+        help="Read-only source audio/video for pause-aware VAD without muxing",
+    )
+    tts.add_argument(
+        "--soft-max-speed",
+        type=float,
+        metavar="N",
+        help="Soft QP speed ceiling; rare outliers may use the hard max speed",
+    )
     tts.add_argument("--adapt-length", dest="rewrite_too_long", action="store_true", help="Shorten lines that are too long for their subtitle slot")
     p.add_argument("--rewrite-too-long", dest="rewrite_too_long", action="store_true", help=argparse.SUPPRESS)
     tts.add_argument("--audio-mode", choices=["replace", "mix", "duck"], help="How to handle original video audio")
@@ -883,6 +928,18 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("dubbing.style_prompt", getattr(args, "style_prompt", None))
     _set("dubbing.tts_workers", getattr(args, "tts_workers", None))
     _set("dubbing.timing", getattr(args, "timing", None))
+    _set("dubbing.scheduler", getattr(args, "scheduler", None))
+    _set(
+        "dubbing.pilot_speed_calibration",
+        getattr(args, "pilot_speed_calibration", None),
+    )
+    _set(
+        "dubbing.pause_aware_grouping",
+        getattr(args, "pause_aware_grouping", None),
+    )
+    _set("dubbing.pause_vad_model_path", getattr(args, "pause_vad_model", None))
+    _set("dubbing.source_audio_path", getattr(args, "source_audio", None))
+    _set("dubbing.global_qp_soft_max_rate", getattr(args, "soft_max_speed", None))
     _set("dubbing.audio_mode", getattr(args, "audio_mode", None))
     _set("dubbing.sample_rate", getattr(args, "sample_rate", None))
     _set("dubbing.speed", getattr(args, "speed", None))
