@@ -180,6 +180,12 @@ videocaptioner dub input.srt --video video.mp4 \
 | `--speaker-clone NAME=AUDIO\|TEXT` | SiliconFlow 音色克隆参考音频与对应文本 |
 | `--clone-audio` / `--clone-text` | 给默认说话人使用 SiliconFlow 音色克隆；Gemini/Edge 不支持 |
 | `--timing balanced/strict/natural/none` | 时间轴策略：默认平衡；`strict` 更贴字幕；`natural` 更保留自然语速 |
+| `--scheduler legacy/global_qp` | 时间轴调度器：默认 `legacy`；`global_qp` 使用全局 1D 凸二次规划统一优化全片起止位置与倍速 |
+| `--pilot-speed-calibration` / `--no-pilot-speed-calibration` | 开启/关闭样本预校准，按全片语速密度自动微调基础合成速率（默认关闭） |
+| `--pause-aware-grouping` / `--no-pause-aware-grouping` | 开启/关闭原声停顿感知，回收字幕尾静音并在真实停顿处阻断跨停顿合并（默认关闭） |
+| `--pause-vad-model FILE` | 停顿感知使用的 Silero VAD ONNX 模型路径（省略时自动回退能量端点检测） |
+| `--source-audio FILE` | 仅用于停顿感知 VAD 分析的原声视频/音频，不混音也不封装视频 |
+| `--soft-max-speed N` | `global_qp` 软倍速舒适上限；常规句贴近该上限，极少数超长句可弹性使用 `--max-speed` 硬上限 |
 | `--adapt-length` | 使用 LLM 缩短明显过长的台词 |
 | `--audio-mode replace/mix/duck` | 输出视频时替换原声、混合原声，或压低原声作为背景 |
 
@@ -200,6 +206,33 @@ max_speed = 1.20
 可用 `videocaptioner config set dubbing.speed 1.05` 和 `videocaptioner config set dubbing.max_speed 1.20` 持久设置，或用 `dub --speed 1.05 --max-speed 1.20` 单次覆盖。`process` 的基础速率通过配置文件设置，上限也支持 `--max-speed 1.20`；环境变量 `VIDEOCAPTIONER_TTS_MAX_SPEED=1.20` 可覆盖上限。优先级仍为命令行 > 环境变量 > 配置文件 > 默认值。已有配置若显式写了基础速率 `1.0` 或上限 `1.40`，仍会使用旧值，需要主动调整；历史成片不会因此改变。
 
 降低上限可能增加超时告警或失败，不能保证每句都在上限内严格贴合原句窗口。`natural` 模式仍保留原有 1.25 倍模式上限，但不会提高更低的配置值；未覆盖配置时三个拟合模式默认都限制在 1.20 倍。
+
+#### 全局 QP 调度与两段式弹性倍速（可选）
+
+为避免逐句贪心挤压或靠改写台词牺牲翻译质量，可选开启三件套（默认全部关闭，保持 `legacy` 行为不变）：
+
+- **停顿感知源时轴（`pause_aware_grouping`）**：对原声做 Silero VAD（未指定模型时回退自适应能量端点），保守回收 ASR 拖尾静音并在真实停顿处阻断跨停顿并句。
+- **样本基础语速校准（`pilot_speed_calibration`）**：抽样 20 句在 `1.0x` 探测并按去尾总时长比微调全片基础语速（`[0.92, 1.12]`），避免对不同语速原片手工调参。
+- **全局 QP 调度 + 两段式弹性倍速（`scheduler = "global_qp"`）**：用 L1+L2 软倍速势垒（`global_qp_soft_max_rate = 1.20`、`max_speed = 1.35`）让常规句贴近 1.20x，仅极少数超长句按感知双坐标上限（绝对语速 + 音节密度 CPS）弹性提速；结合停顿衰减平滑、在线引擎速率增益 $\beta$ 补偿与物理间隙死区，优先原生重合成并减少多余 `atempo` 拉伸。同时在 `*.dubbing.json` 中只读输出 `overrun_review_items` 供人工复核，不自动改写译文。
+
+```toml
+[dubbing]
+scheduler = "global_qp"
+pilot_speed_calibration = true
+pause_aware_grouping = true
+pause_vad_model_path = ""
+max_speed = 1.35
+global_qp_soft_max_rate = 1.20
+global_qp_w_soft_speed = 250.0
+global_qp_w_soft_speed_l1 = 12.0
+global_qp_abs_soft_speed = 1.28
+global_qp_abs_hard_speed = 1.40
+global_qp_soft_max_cps = 6.8
+global_qp_hard_max_cps = 8.0
+global_qp_smooth_pause_decay_ms = 1000.0
+global_qp_native_deadzone = 0.12
+rewrite_too_long = false
+```
 
 ---
 

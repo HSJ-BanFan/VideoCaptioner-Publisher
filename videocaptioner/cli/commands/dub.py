@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from pathlib import Path
+from typing import Optional
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
@@ -116,6 +117,15 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
     preset_name = get(config, "dubbing.preset", "")
     if preset_name and abs(configured_speed - 1.0) < 1e-6:
         configured_speed = get_dubbing_preset(preset_name).default_speed
+    soft_max_rate_raw = get(config, "dubbing.global_qp_soft_max_rate", None)
+    global_qp_soft_max_rate = (
+        None if soft_max_rate_raw in (None, "") else float(soft_max_rate_raw)
+    )
+
+    def _optional_float(key: str, default: Optional[float]) -> Optional[float]:
+        raw = get(config, key, default)
+        return None if raw in (None, "") else float(raw)
+
     return DubbingConfig(
         provider=provider,
         api_key=get(config, "dubbing.api_key", ""),
@@ -131,6 +141,40 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
         style_prompt=resolved["style_prompt"],
         fit_mode=fit_mode,
         max_speed=max_speed,
+        scheduler=get(config, "dubbing.scheduler", "legacy"),
+        global_qp_min_rate=float(get(config, "dubbing.global_qp_min_rate", 1.0)),
+        global_qp_soft_max_rate=global_qp_soft_max_rate,
+        global_qp_w_soft_speed=float(
+            get(config, "dubbing.global_qp_w_soft_speed", 250.0)
+        ),
+        global_qp_w_soft_speed_l1=float(
+            get(config, "dubbing.global_qp_w_soft_speed_l1", 12.0)
+        ),
+        global_qp_abs_soft_speed=_optional_float(
+            "dubbing.global_qp_abs_soft_speed", 1.28
+        ),
+        global_qp_abs_hard_speed=_optional_float(
+            "dubbing.global_qp_abs_hard_speed", 1.40
+        ),
+        global_qp_soft_max_cps=_optional_float(
+            "dubbing.global_qp_soft_max_cps", 6.8
+        ),
+        global_qp_hard_max_cps=_optional_float(
+            "dubbing.global_qp_hard_max_cps", 8.0
+        ),
+        global_qp_smooth_pause_decay_ms=float(
+            get(config, "dubbing.global_qp_smooth_pause_decay_ms", 1000.0)
+        ),
+        global_qp_native_deadzone=float(get(config, "dubbing.global_qp_native_deadzone", 0.12)),
+        pilot_speed_calibration=bool(get(config, "dubbing.pilot_speed_calibration", False)),
+        pilot_sample_size=int(get(config, "dubbing.pilot_sample_size", 20)),
+        pilot_target_occupancy=float(get(config, "dubbing.pilot_target_occupancy", 0.88)),
+        pilot_min_speed=float(get(config, "dubbing.pilot_min_speed", 0.92)),
+        pilot_max_speed=float(get(config, "dubbing.pilot_max_speed", 1.12)),
+        pause_aware_grouping=bool(get(config, "dubbing.pause_aware_grouping", False)),
+        pause_vad_model_path=str(get(config, "dubbing.pause_vad_model_path", "") or ""),
+        pause_silence_break_ms=int(get(config, "dubbing.pause_silence_break_ms", 380)),
+        source_audio_path=str(get(config, "dubbing.source_audio_path", "") or ""),
         target_padding_ms=int(get(config, "dubbing.target_padding_ms", 80)),
         rewrite_too_long=bool(get(config, "dubbing.rewrite_too_long", False)),
         rewrite_threshold=float(get(config, "dubbing.rewrite_threshold", 1.15)),
