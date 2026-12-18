@@ -1,9 +1,10 @@
 """Parse subtitle files into dubbing segments without corrupting normal prose."""
 
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from videocaptioner.core.asr.asr_data import ASRData
 
@@ -153,6 +154,63 @@ def _select_subtitle_tracks(
     return first, ""
 
 
+def _extract_provenance(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Loose-read optional L3 provenance fields; ignore missing or invalid values."""
+    provenance: dict[str, Any] = {}
+
+    value = item.get("utterance_id")
+    if isinstance(value, str):
+        if value.strip():
+            provenance["utterance_id"] = value
+    elif isinstance(value, int) and not isinstance(value, bool):
+        provenance["utterance_id"] = value
+
+    value = item.get("display_cue_ids")
+    if isinstance(value, list):
+        cue_ids = [
+            entry
+            for entry in value
+            if (isinstance(entry, str) and entry.strip())
+            or (isinstance(entry, int) and not isinstance(entry, bool))
+        ]
+        if cue_ids:
+            provenance["display_cue_ids"] = cue_ids
+
+    value = item.get("raw_subtitle")
+    if isinstance(value, str) and value.strip():
+        provenance["raw_subtitle"] = value
+
+    value = item.get("vad_silence_after_ms")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            if math.isfinite(value) and value >= 0:
+                provenance["vad_silence_after_ms"] = value
+        except (OverflowError, TypeError):
+            pass
+
+    value = item.get("is_sentence_end")
+    if isinstance(value, bool):
+        provenance["is_sentence_end"] = value
+
+    value = item.get("projection_status")
+    if isinstance(value, str) and value.strip():
+        provenance["projection_status"] = value
+
+    value = item.get("optimized_word_map")
+    if isinstance(value, (dict, list)):
+        provenance["optimized_word_map"] = value
+
+    for key in ("timing_clock", "timing_state", "vad_boundary_policy"):
+        value = item.get(key)
+        if isinstance(value, str):
+            if value.strip():
+                provenance[key] = value
+        elif isinstance(value, (dict, list)) and value:
+            provenance[key] = value
+
+    return provenance or None
+
+
 def _from_json(data: Any, text_track: str) -> list[DubbingSegment]:
     if isinstance(data, dict):
         items = [
@@ -230,6 +288,7 @@ def _from_json(data: Any, text_track: str) -> list[DubbingSegment]:
                 speaker=speaker or "default",
                 text=text,
                 source_text=src_out,
+                provenance=_extract_provenance(item),
             )
         )
     return segments

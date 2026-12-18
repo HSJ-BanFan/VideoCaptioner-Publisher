@@ -66,8 +66,10 @@ def test_explicit_mix_mode_retains_legacy_mix(tmp_path, monkeypatch):
     assert "amix=inputs=2:duration=longest" in seen[0][seen[0].index("-filter_complex") + 1]
 
 
-def _run(cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def _run(cmd, *, timeout: float = 30.0):
+    return subprocess.run(
+        cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+    )
 
 
 @pytest.fixture(scope="module")
@@ -91,7 +93,14 @@ def media(tmp_path_factory):
 @pytest.mark.parametrize("preset", list(AUDIO_MIX_PRESETS))
 @pytest.mark.parametrize("kind,dub,duration", [("missing", "short", 1.0), ("silent", "short", 1.0),
                                               ("audible", "short", 1.0), ("audible", "long", 1.6)])
-def test_real_mux_edges(media, tmp_path, preset, kind, dub, duration):
+def test_real_mux_edges(media, tmp_path, monkeypatch, preset, kind, dub, duration):
+    real_run = subprocess.run
+
+    def bounded_run(cmd, *args, **kwargs):
+        kwargs.setdefault("timeout", 30.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("videocaptioner.core.dubbing.audio.subprocess.run", bounded_run)
     out = tmp_path / "out.mp4"
     mux_audio_with_video(str(media / f"{kind}.mp4"), str(media / f"{dub}.wav"), str(out),
                          audio_mode="duck", audio_mix_preset=preset)
@@ -104,7 +113,7 @@ def test_real_mux_edges(media, tmp_path, preset, kind, dub, duration):
         if stream["codec_type"] == "audio":
             assert stream["sample_rate"] == "48000"
             assert stream["channels"] == 2
-    _run(["ffmpeg", "-v", "error", "-xerror", "-i", str(out), "-f", "null", "-"])
+    _run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(out), "-f", "null", "-"])
 
 
 @pytest.mark.parametrize("preset", list(AUDIO_MIX_PRESETS) + ["dub-only"])

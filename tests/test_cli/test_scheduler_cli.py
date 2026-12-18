@@ -17,6 +17,9 @@ def test_dubbing_scheduler_defaults_are_legacy_and_opt_in():
     assert dubbing["global_qp_hard_max_cps"] == 8.0
     assert dubbing["global_qp_smooth_pause_decay_ms"] == 1000.0
     assert dubbing["global_qp_native_deadzone"] == 0.12
+    assert dubbing["global_qp_w_continuation_gap"] == 3.5
+    assert dubbing["global_qp_continuation_start_weight"] == 0.35
+    assert dubbing["global_qp_continuation_gap_pad_ms"] == 260
     assert dubbing["pilot_sample_size"] == 20
     assert dubbing["pilot_target_occupancy"] == 0.88
     assert dubbing["pilot_min_speed"] == 0.92
@@ -46,6 +49,9 @@ def test_build_dubbing_config_forwards_scheduler_and_pilot_fields(tmp_path):
                 "global_qp_hard_max_cps": 7.8,
                 "global_qp_smooth_pause_decay_ms": 850.0,
                 "global_qp_native_deadzone": 0.06,
+                "global_qp_w_continuation_gap": 4.2,
+                "global_qp_continuation_start_weight": 0.25,
+                "global_qp_continuation_gap_pad_ms": 220,
                 "pilot_speed_calibration": True,
                 "pilot_sample_size": 8,
                 "pilot_target_occupancy": 0.86,
@@ -70,6 +76,9 @@ def test_build_dubbing_config_forwards_scheduler_and_pilot_fields(tmp_path):
     assert dub.global_qp_hard_max_cps == 7.8
     assert dub.global_qp_smooth_pause_decay_ms == 850.0
     assert dub.global_qp_native_deadzone == 0.06
+    assert dub.global_qp_w_continuation_gap == 4.2
+    assert dub.global_qp_continuation_start_weight == 0.25
+    assert dub.global_qp_continuation_gap_pad_ms == 220
     assert dub.pilot_speed_calibration is True
     assert dub.pilot_sample_size == 8
     assert dub.pilot_target_occupancy == 0.86

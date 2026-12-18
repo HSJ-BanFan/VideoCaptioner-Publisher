@@ -280,10 +280,40 @@ def run(args: Namespace, config: dict) -> int:
             pct = min(int(_done_count / _total_count * 100), 95)
             progress.update(pct)
 
+    from videocaptioner.core.split.utterance_projection import (
+        resolve_utterance_display_config,
+    )
+
+    ud_config = resolve_utterance_display_config(config, args)
+    speech_activity = None
+
     try:
-        # Stage 1: Split — default uses SubtitleSplitter (26/20 natural semantic phrases);
-        # opt-in --sentence-first uses group_words_to_sentences.
-        if need_split and sentence_first:
+        # Stage 1: Split — opt-in decoupled L4 utterances, opt-in --sentence-first,
+        # or default SubtitleSplitter (26/20 natural semantic phrases).
+        if need_split and ud_config.enabled:
+            if progress:
+                progress.update(5, "Grouping acoustic-syntactic utterances...")
+            from videocaptioner.core.asr.speech_activity import (
+                SpeechActivityTrack,
+                find_parakeet_report_for_subtitle,
+            )
+            from videocaptioner.core.split.utterance_projection import (
+                group_words_to_utterances,
+            )
+
+            pk_report = find_parakeet_report_for_subtitle(input_path)
+            speech_activity = (
+                SpeechActivityTrack.from_parakeet_report(pk_report)
+                if pk_report is not None
+                else SpeechActivityTrack.unavailable()
+            )
+            asr_data = group_words_to_utterances(
+                asr_data,
+                speech_activity=speech_activity,
+                config=ud_config,
+            )
+            _total_count = max(len(asr_data.segments), 1)
+        elif need_split and sentence_first:
             if progress:
                 progress.update(5, "Grouping sentences...")
             from videocaptioner.core.split.sentence_grouper import (
@@ -424,12 +454,25 @@ def run(args: Namespace, config: dict) -> int:
                 context_bundle=context_bundle if is_llm_translator else None,
                 max_repair_ratio=max_repair_ratio,
                 include_slot_durations=pacing_hint if is_llm_translator else False,
+                sentence_aware_batching=ud_config.enabled if is_llm_translator else False,
             )
             asr_data = translator.translate_subtitle(asr_data)
 
-        # Stage 5: Optional post-translation display split & punctuation handling
+        # Stage 5: Optional post-translation display projection/split & punctuation handling
         # (.json preserves full spoken punctuation 。？！ + original_subtitle for downstream dub)
-        if display_split and need_translate:
+        if ud_config.enabled and need_translate:
+            if progress:
+                progress.update(90, "Projecting bilingual display cues...")
+            from videocaptioner.core.split.utterance_projection import (
+                project_utterances_to_display_cues,
+            )
+            asr_data = project_utterances_to_display_cues(
+                asr_data,
+                config=ud_config,
+                speech_activity=speech_activity,
+                llm_model=llm_model if (translator_service == "llm" and llm_model) else None,
+            )
+        elif display_split and need_translate:
             if progress:
                 progress.update(90, "Splitting subtitles for display...")
             from videocaptioner.core.split.sentence_grouper import (

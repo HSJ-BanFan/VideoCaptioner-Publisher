@@ -233,7 +233,11 @@ def run(args: Namespace, config: dict) -> int:
         resolved_metadata_file = str(metadata_path) if metadata_path else ""
 
         # Dubbing always needs intact natural sentences; post-WordBoundary splitting happens in dub.
-        effective_display_split = False if do_dub else bool(
+        from videocaptioner.core.split.utterance_projection import (
+            resolve_utterance_display_config,
+        )
+        ud_enabled = resolve_utterance_display_config(config, args).enabled
+        effective_display_split = False if (do_dub or ud_enabled) else bool(
             getattr(args, "display_split", False) or get(config, "subtitle.display_split", False)
         )
         sub_config = deepcopy(config)
@@ -254,6 +258,7 @@ def run(args: Namespace, config: dict) -> int:
             legacy_split=getattr(args, "legacy_split", False),
             display_split=effective_display_split,
             display_max_cjk=getattr(args, "display_max_cjk", None),
+            decouple_utterance_display=getattr(args, "decouple_utterance_display", None),
             verbose=verbose,
             quiet=quiet,
             config=getattr(args, "config", None),
@@ -301,8 +306,9 @@ def run(args: Namespace, config: dict) -> int:
             text_track = "second" if layout_for_dub == "source-above" else "first"
         else:
             text_track = "first"
+        dub_subtitle_path = _prepare_dubbing_subtitle_input(subtitle_path, out_dir)
         dub_args = Namespace(
-            subtitle=subtitle_path,
+            subtitle=dub_subtitle_path,
             video=None if is_audio else str(path),
             output=dub_video_path or dub_audio_path,
             audio_output=dub_audio_path,
@@ -444,6 +450,76 @@ def _export_json_subtitle_for_synthesize(
     return str(json_path)
 
 
+def _prepare_dubbing_subtitle_input(subtitle_path: str, out_dir: Path) -> str:
+    """Adapt schema_version>=2 JSON to a flat v1 utterance track for legacy dubbing parsers.
+
+    Default schema_version==1 JSON and SRT/ASS inputs pass through untouched.
+    This lets opt-in L3+L4 decoupled output drive dubbing with intact semantic
+    utterances without requiring immediate edits to core/dubbing/subtitle_parser.py.
+    Flat legacy keys/values are unchanged; optional provenance keys from the v2
+    payload are copied per utterance for newer loosely-reading dubbing parsers.
+    """
+    sub_file = Path(subtitle_path)
+    if sub_file.suffix.lower() != ".json" or not sub_file.exists():
+        return subtitle_path
+    import json
+
+    from videocaptioner.core.asr.asr_data import ASRData
+
+    try:
+        payload = json.loads(sub_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return subtitle_path
+    if not isinstance(payload, dict) or int(payload.get("schema_version", 1)) < 2:
+        return subtitle_path
+    utterances = ASRData.utterances_from_json(payload)
+    utterance_data = ASRData(utterances, schema_version=1)
+    flat = utterance_data.to_json()
+    raw_utterances = payload.get("utterances")
+    utterance_items = (
+        [item for item in raw_utterances if isinstance(item, dict)]
+        if isinstance(raw_utterances, list)
+        else []
+    )
+    top_level_provenance: dict[str, object] = {}
+    for key in ("timing_clock", "timing_state", "vad_boundary_policy"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if (isinstance(value, str) and value.strip()) or (
+            isinstance(value, (dict, list)) and bool(value)
+        ):
+            top_level_provenance[key] = value
+    for entry, item in zip(flat.values(), utterance_items):
+        if not isinstance(entry, dict):
+            continue
+        for key in (
+            "utterance_id",
+            "display_cue_ids",
+            "vad_silence_after_ms",
+            "is_sentence_end",
+            "projection_status",
+        ):
+            if key in item:
+                entry[key] = item[key]
+        if item.get("optimized_word_map") is not None:
+            entry["optimized_word_map"] = item["optimized_word_map"]
+        raw_text = item.get("raw_subtitle")
+        if not isinstance(raw_text, str) or not raw_text:
+            fallback_raw = item.get("original_subtitle")
+            raw_text = fallback_raw if isinstance(fallback_raw, str) else ""
+        if raw_text:
+            entry["raw_subtitle"] = raw_text
+        entry.update(top_level_provenance)
+    handoff_path = out_dir / f"{sub_file.stem}_utterances_dub_input.json"
+    handoff_path.parent.mkdir(parents=True, exist_ok=True)
+    handoff_path.write_text(
+        json.dumps(flat, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return str(handoff_path)
+
+
 def _sync_subtitle_to_dubbing_plan(
     subtitle_path: str,
     dub_report_path: Path,
@@ -466,14 +542,17 @@ def _sync_subtitle_to_dubbing_plan(
         direct_srt = dub_report_path.with_suffix("").with_suffix(".srt")
         asr_data = ASRData.from_subtitle_file(subtitle_path)
         is_json_sub = Path(subtitle_path).suffix.lower() == ".json"
+        is_v2_json = is_json_sub and asr_data.schema_version >= 2
         layout_str = getattr(args, "layout", None) or get(config, "synthesize.layout", "target-above")
         has_second = any(bool(s.translated_text and s.translated_text.strip()) for s in asr_data.segments)
         # Source-visible cues remain on the source clock even when Chinese TTS
         # finishes early (or late). Do not project source words through dub slots.
         preserve_source_timing = layout_str == "source-only" or (has_second and layout_str != "target-only")
         is_monolingual_output = (not has_second) or (is_json_sub and layout_str == "target-only")
-        # Keep the post-WordBoundary display path for dubbed target/monolingual output.
-        if not preserve_source_timing and is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0:
+        # Keep the post-WordBoundary display path for dubbed legacy target/monolingual
+        # output. Schema v2 has its own decoupled display cues (cue IDs/spans/
+        # projection); those must be projected instead of replaced by lossy direct SRT.
+        if not preserve_source_timing and is_monolingual_output and direct_srt.exists() and int(report.get("display_cue_count", 0)) > 0 and not is_v2_json:
             return str(direct_srt)
 
         if not preserve_source_timing and len(asr_data.segments) == len(rep_segs):
@@ -509,6 +588,11 @@ def _sync_subtitle_to_dubbing_plan(
             asr_data.save(str(srt_path), layout=physical_layout)
             return str(srt_path)
         json_path = synced_out_path.with_suffix(".json")
+        if is_v2_json and not preserve_source_timing:
+            # Top-level timing_clock/timing_state describe the untouched utterance
+            # track; display cues have been projected to the dubbed timeline.
+            asr_data.metadata["display_timing_clock"] = "dubbed_audio"
+            asr_data.metadata["display_timing_state"] = "projected_to_dubbed_timeline"
         asr_data.remove_punctuation()
         asr_data.save(str(json_path))
         return str(json_path)

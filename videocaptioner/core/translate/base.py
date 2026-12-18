@@ -2,6 +2,7 @@
 
 import atexit
 import contextvars
+import re
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, List, Optional, Tuple, TypeGuard, cast
@@ -19,6 +20,7 @@ from videocaptioner.core.utils.logger import setup_logger
 logger = setup_logger("subtitle_translator")
 
 TRANSLATE_CACHE_SCHEMA_VERSION = "v3"
+_SENTENCE_END_RE = re.compile(r"[.!?。！？][\"'”’）\)\]】》]*$")
 
 
 class BaseTranslator(ABC):
@@ -30,12 +32,15 @@ class BaseTranslator(ABC):
         batch_num: int,
         target_language: TargetLanguage,
         update_callback: Optional[Callable],
+        *,
+        sentence_aware_batching: bool = False,
     ):
         self.thread_num = thread_num
         self.batch_num = batch_num
         self.target_language = target_language
         self.is_running = True
         self.update_callback = update_callback
+        self.sentence_aware_batching = bool(sentence_aware_batching)
         self.executor = None
         self._cache = get_translate_cache()
         self._chunk_neighbors: Dict[int, Tuple[List[str], List[str]]] = {}
@@ -80,7 +85,12 @@ class BaseTranslator(ABC):
                 asr_data.segments, translated_list
             )
 
-            return ASRData(new_segments)
+            return ASRData(
+                new_segments,
+                utterances=asr_data.utterances,
+                schema_version=asr_data.schema_version,
+                metadata=asr_data.metadata,
+            )
         except Exception as e:
             logger.error(f"Translation failed: {str(e)}")
             raise RuntimeError(f"Translation failed: {str(e)}") from e
@@ -126,10 +136,56 @@ class BaseTranslator(ABC):
             return [], []
         return self._chunk_neighbors.get(chunk[0].index, ([], []))
 
+    @staticmethod
+    def _ends_natural_sentence(item: SubtitleProcessData) -> bool:
+        return bool(_SENTENCE_END_RE.search((item.original_text or "").strip()))
+
+    def _slice_chapter_run(
+        self, run: List[SubtitleProcessData]
+    ) -> List[List[SubtitleProcessData]]:
+        if not self.sentence_aware_batching or self.batch_num <= 1 or len(run) <= self.batch_num:
+            return [
+                run[j : j + self.batch_num] for j in range(0, len(run), self.batch_num)
+            ]
+
+        chunks: List[List[SubtitleProcessData]] = []
+        n = len(run)
+        pos = 0
+        lookahead = max(2, min(6, self.batch_num // 2))
+        min_batch = max(1, self.batch_num // 2)
+
+        while pos < n:
+            if n - pos <= self.batch_num:
+                chunks.append(run[pos:])
+                break
+            nominal_end = pos + self.batch_num
+            cut = nominal_end
+            if not self._ends_natural_sentence(run[nominal_end - 1]):
+                found_forward = None
+                max_end = min(n, nominal_end + lookahead)
+                for cand in range(nominal_end + 1, max_end + 1):
+                    if self._ends_natural_sentence(run[cand - 1]):
+                        found_forward = cand
+                        break
+                if found_forward is not None:
+                    cut = found_forward
+                else:
+                    found_back = None
+                    min_end = pos + min_batch
+                    for cand in range(nominal_end - 1, min_end - 1, -1):
+                        if self._ends_natural_sentence(run[cand - 1]):
+                            found_back = cand
+                            break
+                    if found_back is not None:
+                        cut = found_back
+            chunks.append(run[pos:cut])
+            pos = cut
+        return chunks
+
     def _split_chunks(
         self, translate_data_list: List[SubtitleProcessData]
     ) -> List[List[SubtitleProcessData]]:
-        """将字幕按章节边界优先、再按 batch_num 分割成块，防止单批混入多个章节上下文"""
+        """将字幕按章节边界优先、再按 batch_num 分割成块（opt-in 模式下尽量在自然句末边界切块）"""
         if not translate_data_list:
             return []
         chunks: List[List[SubtitleProcessData]] = []
@@ -137,14 +193,10 @@ class BaseTranslator(ABC):
         current_chapter = translate_data_list[0].chapter_index
         for i in range(1, len(translate_data_list)):
             if translate_data_list[i].chapter_index != current_chapter:
-                run = translate_data_list[run_start:i]
-                for j in range(0, len(run), self.batch_num):
-                    chunks.append(run[j : j + self.batch_num])
+                chunks.extend(self._slice_chapter_run(translate_data_list[run_start:i]))
                 run_start = i
                 current_chapter = translate_data_list[i].chapter_index
-        tail = translate_data_list[run_start:]
-        for j in range(0, len(tail), self.batch_num):
-            chunks.append(tail[j : j + self.batch_num])
+        chunks.extend(self._slice_chapter_run(translate_data_list[run_start:]))
         return chunks
 
     def _parallel_translate(

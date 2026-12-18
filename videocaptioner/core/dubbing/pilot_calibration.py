@@ -87,15 +87,22 @@ def select_pilot_indices(
     pick = min(sample_size, count)
     if pick == 1:
         return [eligible[count // 2]]
-    picked_positions: list[int] = []
+    if pick == count:
+        return list(eligible)
+    lo = int(windows_ms[eligible[0]])
+    hi = int(windows_ms[eligible[-1]])
+    picked: list[int] = []
+    used: set[int] = set()
     for slot in range(pick):
-        position = int(round(slot * (count - 1) / (pick - 1)))
-        while position in picked_positions and position + 1 < count:
-            position += 1
-        while position in picked_positions and position > 0:
-            position -= 1
-        picked_positions.append(position)
-    return [eligible[position] for position in picked_positions]
+        target = lo + (hi - lo) * slot / (pick - 1)
+        remaining = [index for index in eligible if index not in used]
+        chosen = min(
+            remaining,
+            key=lambda index: (abs(int(windows_ms[index]) - target), index),
+        )
+        picked.append(chosen)
+        used.add(chosen)
+    return picked
 
 
 def compute_calibrated_speed(

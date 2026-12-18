@@ -1232,3 +1232,117 @@ def test_mux_dubbed_audio_sets_192k_aac_bitrate_for_replace_and_mix(tmp_path, mo
     for cmd in recorded_cmds:
         aac_idx = cmd.index("-c:a")
         assert cmd[aac_idx : aac_idx + 4] == ["-c:a", "aac", "-b:a", "192k"]
+
+
+def test_long_sentence_dp_keeps_correlative_phrase_intact_and_avoids_overloaded_tail(monkeypatch):
+    """Long (>12s) continuous sentence avoids splitting 'between A | and B' and overloaded tail."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+        pause_aware_grouping=True,
+    )
+    pipeline = DubbingPipeline(cfg)
+    segs = [
+        DubbingSegment(
+            index=143,
+            start_ms=450480,
+            end_ms=456240,
+            text="而且，我们确实可以用科学的方法，来讨论人们如何解读图像，",
+            source_text="And there are real scientific ways that we can talk about the way that people interpret images",
+        ),
+        DubbingSegment(
+            index=144,
+            start_ms=456240,
+            end_ms=460720,
+            text="以及杂乱、难以辨认的图像，",
+            source_text="and the difference between something that's messy and not easy to recognize",
+        ),
+        DubbingSegment(
+            index=145,
+            start_ms=460720,
+            end_ms=463040,
+            text="和清晰、一目了然的图像之间有什么区别。",
+            source_text="and something that's very clear and straightforward.",
+        ),
+    ]
+
+    # (a) Without speech mask: syntax + density DP chooses [143] + [144, 145]
+    groups_no_mask = pipeline._build_phrase_groups(segs)
+    assert [[s.index for s in g.segments] for g in groups_no_mask] == [[143], [144, 145]]
+    # Full text/word conservation across groups
+    assert groups_no_mask[0].tts_text == segs[0].text
+    assert segs[1].text in groups_no_mask[1].tts_text
+    assert segs[2].text in groups_no_mask[1].tts_text
+
+    # (b) With speech mask (224ms breath at 143->144, continuous speech at 144->145)
+    import numpy as np
+
+    mask = np.ones(15000, dtype=bool)
+    # 7 frames = 224ms silence just before 456240ms
+    boundary_frame = int(456240 // 32)
+    mask[boundary_frame - 7 : boundary_frame] = False
+    groups_with_mask = pipeline._build_phrase_groups(segs, speech_mask=mask, pause_gap_ms=322)
+    assert [[s.index for s in g.segments] for g in groups_with_mask] == [[143], [144, 145]]
+
+
+def test_long_sentence_dp_prefers_source_clause_comma_over_subject_verb_split(monkeypatch):
+    """Source clause comma beats an unpunctuated subject-predicate split even if durations differ."""
+    monkeypatch.setattr(
+        "videocaptioner.core.dubbing.pipeline.create_speech_synthesizer",
+        lambda _config: FakeSynthesizer(),
+    )
+    cfg = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="test-model",
+        voice="Kore",
+    )
+    pipeline = DubbingPipeline(cfg)
+    segs = [
+        DubbingSegment(
+            index=50,
+            start_ms=0,
+            end_ms=4000,
+            text="这不是要贬低大家创作的这些出色作品，",
+            source_text="That's not to take away from some of this really amazing art that people are doing,",
+        ),
+        DubbingSegment(
+            index=51,
+            start_ms=4000,
+            end_ms=7520,
+            text="而是说，刚开始学像素画的人，",
+            source_text="but it is to say that people who are just starting out in pixel art",
+        ),
+        DubbingSegment(
+            index=52,
+            start_ms=7520,
+            end_ms=10000,
+            text="会很难进步，",
+            source_text="are going to have a hard time progressing",
+        ),
+        DubbingSegment(
+            index=53,
+            start_ms=10000,
+            end_ms=12160,
+            text="如果一直只用小画布，",
+            source_text="if they stay inside of small canvases",
+        ),
+        DubbingSegment(
+            index=54,
+            start_ms=12160,
+            end_ms=15680,
+            text="还拿自己的画跟右边这样的作品比较。",
+            source_text="when they're comparing their art to work like this one on the right.",
+        ),
+    ]
+    groups = pipeline._build_phrase_groups(segs)
+    assert [[s.index for s in g.segments] for g in groups] == [[50], [51, 52, 53, 54]]
+

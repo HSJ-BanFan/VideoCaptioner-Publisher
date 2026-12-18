@@ -212,6 +212,8 @@ def _build_subtitle_parser(subparsers) -> None:
     proc.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
     proc.add_argument("--display-split", action="store_true",
                       help="Split long translated sentences for display (for subtitle-only export without dubbing)")
+    proc.add_argument("--decouple-utterance-display", action="store_true",
+                      help="Opt-in L3+L4 decoupled semantic utterances and conserved bilingual display cues (schema_version=2 JSON)")
 
     trans = p.add_argument_group("Translation options")
     trans.add_argument(
@@ -460,6 +462,8 @@ def _build_process_parser(subparsers) -> None:
     pipe.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
     pipe.add_argument("--display-split", action="store_true",
                       help="Split long translated sentences for display (ignored when --dub is active)")
+    pipe.add_argument("--decouple-utterance-display", action="store_true",
+                      help="Opt-in L3+L4 decoupled semantic utterances and conserved bilingual display cues (schema_version=2 JSON)")
     pipe.add_argument("--no-synthesize", action="store_true", help="Skip video synthesis (output subtitles only)")
     pipe.add_argument("--dub", action="store_true", help="Generate dubbed audio/video after subtitle processing")
     pipe.add_argument("--dub-only", action="store_true", help="Output only the dubbed result, skipping subtitle burn/embedding")
@@ -873,6 +877,8 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
         _set("subtitle.sentence_first", False)
     if getattr(args, "display_split", False):
         _set("subtitle.display_split", True)
+    if getattr(args, "decouple_utterance_display", False):
+        _set("subtitle.decouple_utterance_display", True)
     display_max_cjk = getattr(args, "display_max_cjk", None)
     if display_max_cjk is not None:
         _set("subtitle.display_max_cjk", display_max_cjk)

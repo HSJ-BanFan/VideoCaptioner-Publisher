@@ -61,12 +61,14 @@ class LLMTranslator(BaseTranslator):
         context_bundle: Optional[VideoContextBundle] = None,
         max_repair_ratio: float = 0.05,
         include_slot_durations: bool = False,
+        sentence_aware_batching: bool = False,
     ):
         super().__init__(
             thread_num=thread_num,
             batch_num=batch_num,
             target_language=target_language,
             update_callback=update_callback,
+            sentence_aware_batching=sentence_aware_batching,
         )
         self.model = model
         self.custom_prompt = custom_prompt
