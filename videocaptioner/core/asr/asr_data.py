@@ -4,7 +4,7 @@ import os
 import platform
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from langdetect import LangDetectException, detect
 
@@ -58,6 +58,16 @@ class ASRDataSeg:
         translated_text: str = "",
         raw_text: str = "",
         words: Optional[List["ASRDataSeg"]] = None,
+        *,
+        utterance_id: Optional[str] = None,
+        cue_id: Optional[str] = None,
+        vad_silence_after_ms: Optional[int] = None,
+        is_sentence_end: Optional[bool] = None,
+        projection: Optional[str] = None,
+        source_origin: Optional[str] = None,
+        word_span: Optional[Tuple[int, int]] = None,
+        zh_char_span: Optional[Tuple[int, int]] = None,
+        optimized_word_map: Optional[List[Tuple[int, int]]] = None,
     ):
         self.text = text
         self.translated_text = translated_text
@@ -65,6 +75,15 @@ class ASRDataSeg:
         self.end_time = end_time
         self.raw_text = raw_text
         self.words = words
+        self.utterance_id = utterance_id
+        self.cue_id = cue_id
+        self.vad_silence_after_ms = vad_silence_after_ms
+        self.is_sentence_end = is_sentence_end
+        self.projection = projection
+        self.source_origin = source_origin
+        self.word_span = word_span
+        self.zh_char_span = zh_char_span
+        self.optimized_word_map = optimized_word_map
 
     def to_srt_ts(self) -> str:
         """Convert to SRT timestamp format"""
@@ -112,10 +131,24 @@ class ASRDataSeg:
 
 
 class ASRData:
-    def __init__(self, segments: List[ASRDataSeg]):
+    def __init__(
+        self,
+        segments: List[ASRDataSeg],
+        *,
+        utterances: Optional[List[ASRDataSeg]] = None,
+        schema_version: int = 1,
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
         filtered_segments = [seg for seg in segments if seg.text and seg.text.strip()]
         filtered_segments.sort(key=lambda x: x.start_time)
         self.segments = filtered_segments
+        self.utterances: Optional[List[ASRDataSeg]] = (
+            [u for u in utterances if u.text and u.text.strip()]
+            if utterances is not None
+            else None
+        )
+        self.schema_version = int(schema_version)
+        self.metadata: Dict[str, Any] = dict(metadata) if metadata else {}
 
     def __iter__(self):
         return iter(self.segments)
@@ -314,7 +347,13 @@ class ASRData:
         raise NotImplementedError("LRC format is not supported")
 
     def to_json(self) -> dict:
-        """Convert to JSON format"""
+        """Convert to JSON format.
+
+        Emits the legacy flat ``{"1": ...}`` dict by default (``schema_version == 1``)
+        and emits the decoupled ``schema_version == 2`` contract when explicitly enabled.
+        """
+        if self.schema_version >= 2 and self.utterances is not None:
+            return self.to_v2_json()
         result_json = {}
         for i, segment in enumerate(self.segments, 1):
             entry = {
@@ -327,6 +366,100 @@ class ASRData:
                 entry["raw_subtitle"] = segment.raw_text
             result_json[str(i)] = entry
         return result_json
+
+    def to_v2_json(self) -> dict:
+        """Serialize decoupled semantic ``utterances`` and source-timed ``display_cues`` (schema_version=2).
+
+        Contract notes:
+        - ``time_unit`` is always ``"ms"`` on the raw untrimmed source audio clock
+          (``timing_clock="source_audio"``, ``timing_state="untrimmed_source_audio"``),
+          so downstream dubbing timing refinement never double-trims utterance bounds.
+        - ``utterances[].vad_silence_after_ms`` follows ``vad_boundary_policy``:
+          ``null`` when VAD is unavailable, ``0`` for continuous speech, or the full
+          contiguous non-speech duration (ms) overlapping ``[left_end - 160ms, right_start + 160ms]``.
+        """
+        utterance_list = self.utterances if self.utterances is not None else self.segments
+        cues_by_uid: Dict[str, List[str]] = {}
+        display_cues_out: List[Dict[str, Any]] = []
+        for c_idx, cue in enumerate(self.segments, 1):
+            cue_id = cue.cue_id or f"c_{c_idx:04d}"
+            uid = cue.utterance_id or f"u_{c_idx:04d}"
+            cues_by_uid.setdefault(uid, []).append(cue_id)
+            cue_entry: Dict[str, Any] = {
+                "cue_id": cue_id,
+                "utterance_id": uid,
+                "start_time": int(cue.start_time),
+                "end_time": int(cue.end_time),
+                "original_subtitle": cue.text,
+                "translated_subtitle": cue.translated_text,
+                "projection": cue.projection or "passthrough",
+                "source_origin": cue.source_origin or "utterance_passthrough",
+            }
+            if cue.word_span is not None:
+                cue_entry["word_span"] = [int(cue.word_span[0]), int(cue.word_span[1])]
+            if cue.zh_char_span is not None:
+                cue_entry["zh_char_span"] = [int(cue.zh_char_span[0]), int(cue.zh_char_span[1])]
+            display_cues_out.append(cue_entry)
+
+        utterances_out: List[Dict[str, Any]] = []
+        for u_idx, utt in enumerate(utterance_list, 1):
+            uid = utt.utterance_id or f"u_{u_idx:04d}"
+            words_payload = [
+                {
+                    "text": w.text.strip(),
+                    "start_time": int(w.start_time),
+                    "end_time": int(w.end_time),
+                }
+                for w in (utt.words or [])
+            ]
+            utt_entry: Dict[str, Any] = {
+                "utterance_id": uid,
+                "start_time": int(utt.start_time),
+                "end_time": int(utt.end_time),
+                "original_subtitle": utt.text,
+                "raw_subtitle": utt.raw_text or utt.text,
+                "translated_subtitle": utt.translated_text,
+                "is_sentence_end": bool(utt.is_sentence_end) if utt.is_sentence_end is not None else False,
+                "vad_silence_after_ms": (
+                    int(utt.vad_silence_after_ms)
+                    if utt.vad_silence_after_ms is not None
+                    else None
+                ),
+                "projection_status": utt.projection or "passthrough",
+                "words": words_payload,
+                "display_cue_ids": cues_by_uid.get(uid, []),
+            }
+            if utt.optimized_word_map is not None:
+                utt_entry["optimized_word_map"] = [
+                    [int(a), int(b)] for a, b in utt.optimized_word_map
+                ]
+            utterances_out.append(utt_entry)
+
+        default_policy = {
+            "source": "unavailable",
+            "mode": "full_contiguous_silence",
+            "boundary_lookback_ms": 160,
+            "boundary_lookahead_ms": 160,
+            "frame_ms": 32.0,
+            "time_unit": "ms",
+            "null_meaning": "vad_unavailable",
+            "zero_meaning": "continuous_speech",
+        }
+        payload: Dict[str, Any] = {
+            "schema_version": 2,
+            "timing_clock": "source_audio",
+            "timing_state": "untrimmed_source_audio",
+            "time_unit": "ms",
+            "vad_boundary_policy": self.metadata.get("vad_boundary_policy", default_policy),
+            "utterances": utterances_out,
+            "display_cues": display_cues_out,
+        }
+        if "projection_config" in self.metadata:
+            payload["projection_config"] = self.metadata["projection_config"]
+        for display_key in ("display_timing_clock", "display_timing_state"):
+            if display_key in self.metadata:
+                payload[display_key] = self.metadata[display_key]
+        return payload
 
     def to_ass(
         self,
@@ -454,29 +587,39 @@ class ASRData:
     def merge_segments(
         self, start_index: int, end_index: int, merged_text: Optional[str] = None
     ):
-        """Merge segments from start_index to end_index (inclusive)."""
+        """Merge segments from start_index to end_index (inclusive), preserving word anchors."""
         if (
             start_index < 0
             or end_index >= len(self.segments)
             or start_index > end_index
         ):
             raise IndexError("Invalid segment index")
-        merged_start_time = self.segments[start_index].start_time
-        merged_end_time = self.segments[end_index].end_time
+        span = self.segments[start_index : end_index + 1]
+        merged_start_time = span[0].start_time
+        merged_end_time = span[-1].end_time
         if merged_text is None:
-            merged_text = "".join(
-                seg.text for seg in self.segments[start_index : end_index + 1]
-            )
+            merged_text = "".join(seg.text for seg in span)
         merged_translated = " ".join(
-            seg.translated_text for seg in self.segments[start_index : end_index + 1]
-            if seg.translated_text
+            seg.translated_text for seg in span if seg.translated_text
         )
-        merged_seg = ASRDataSeg(merged_text, merged_start_time, merged_end_time,
-                                translated_text=merged_translated)
+        merged_raw = "".join(seg.raw_text or seg.text for seg in span)
+        merged_words: Optional[List[ASRDataSeg]] = None
+        if any(seg.words is not None for seg in span):
+            merged_words = []
+            for seg in span:
+                merged_words.extend(seg.words if seg.words is not None else [seg])
+        merged_seg = ASRDataSeg(
+            merged_text,
+            merged_start_time,
+            merged_end_time,
+            translated_text=merged_translated,
+            raw_text=merged_raw if merged_raw != merged_text else "",
+            words=merged_words,
+        )
         self.segments[start_index : end_index + 1] = [merged_seg]
 
     def merge_with_next_segment(self, index: int) -> None:
-        """Merge segment at index with next segment."""
+        """Merge segment at index with next segment, preserving word anchors."""
         if index < 0 or index >= len(self.segments) - 1:
             raise IndexError("Index out of range or no next segment to merge")
         current_seg = self.segments[index]
@@ -485,8 +628,20 @@ class ASRData:
         merged_translated = ""
         if current_seg.translated_text or next_seg.translated_text:
             merged_translated = f"{current_seg.translated_text} {next_seg.translated_text}".strip()
-        merged_seg = ASRDataSeg(merged_text, current_seg.start_time, next_seg.end_time,
-                                translated_text=merged_translated)
+        merged_raw = f"{current_seg.raw_text or current_seg.text} {next_seg.raw_text or next_seg.text}"
+        merged_words: Optional[List[ASRDataSeg]] = None
+        if current_seg.words is not None or next_seg.words is not None:
+            merged_words = list(
+                current_seg.words if current_seg.words is not None else [current_seg]
+            ) + list(next_seg.words if next_seg.words is not None else [next_seg])
+        merged_seg = ASRDataSeg(
+            merged_text,
+            current_seg.start_time,
+            next_seg.end_time,
+            translated_text=merged_translated,
+            raw_text=merged_raw if merged_raw != merged_text else "",
+            words=merged_words,
+        )
         self.segments[index] = merged_seg
         del self.segments[index + 1]
 
@@ -561,8 +716,141 @@ class ASRData:
             raise ValueError(f"Unsupported file format: {suffix}")
 
     @staticmethod
+    def _parse_v2_utterances(json_data: dict) -> List[ASRDataSeg]:
+        """Parse ``utterances[]`` entries from a schema_version=2 JSON payload."""
+        utterances: List[ASRDataSeg] = []
+        raw_utterances = json_data.get("utterances")
+        if not isinstance(raw_utterances, list):
+            return utterances
+        for idx, item in enumerate(raw_utterances, 1):
+            if not isinstance(item, dict):
+                continue
+            raw_words = item.get("words")
+            words: Optional[List[ASRDataSeg]] = None
+            if isinstance(raw_words, list) and raw_words:
+                words = [
+                    ASRDataSeg(
+                        text=str(w["text"]),
+                        start_time=int(w["start_time"]),
+                        end_time=int(w["end_time"]),
+                    )
+                    for w in raw_words
+                    if isinstance(w, dict) and str(w.get("text", "")).strip()
+                ]
+            raw_map = item.get("optimized_word_map")
+            opt_map: Optional[List[Tuple[int, int]]] = None
+            if isinstance(raw_map, list):
+                opt_map = [
+                    (int(pair[0]), int(pair[1]))
+                    for pair in raw_map
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ]
+            vad_raw = item.get("vad_silence_after_ms")
+            vad_ms = int(vad_raw) if vad_raw is not None else None
+            is_end_raw = item.get("is_sentence_end")
+            utterances.append(
+                ASRDataSeg(
+                    text=str(item["original_subtitle"]),
+                    translated_text=str(item.get("translated_subtitle", "")),
+                    start_time=int(item["start_time"]),
+                    end_time=int(item["end_time"]),
+                    raw_text=str(item.get("raw_subtitle", "")),
+                    words=words,
+                    utterance_id=str(item.get("utterance_id") or f"u_{idx:04d}"),
+                    vad_silence_after_ms=vad_ms,
+                    is_sentence_end=bool(is_end_raw) if is_end_raw is not None else None,
+                    projection=str(item.get("projection_status") or "passthrough"),
+                    optimized_word_map=opt_map,
+                )
+            )
+        return utterances
+
+    @staticmethod
+    def utterances_from_json(json_data: dict) -> List[ASRDataSeg]:
+        """Return semantic utterances from either v2 (``utterances[]``) or legacy v1 flat JSON."""
+        if isinstance(json_data, dict) and (
+            int(json_data.get("schema_version", 1)) >= 2 or "utterances" in json_data
+        ):
+            return ASRData._parse_v2_utterances(json_data)
+        return ASRData.from_json(json_data).segments
+
+    @staticmethod
     def from_json(json_data: dict) -> "ASRData":
-        """Create ASRData from JSON data"""
+        """Create ASRData from either legacy v1 flat JSON or v2 decoupled JSON.
+
+        For schema_version >= 2, ``segments`` holds the source-timed ``display_cues``
+        (so existing renderers/synthesizers work transparently) while ``utterances``
+        preserves the full semantic utterance layer with acoustic ``words[]``.
+        """
+        if isinstance(json_data, dict) and (
+            int(json_data.get("schema_version", 1)) >= 2 or "display_cues" in json_data
+        ):
+            utterances = ASRData._parse_v2_utterances(json_data)
+            utt_by_id = {u.utterance_id: u for u in utterances if u.utterance_id}
+            raw_cues = json_data.get("display_cues")
+            if not isinstance(raw_cues, list):
+                raw_cues = []
+            cues: List[ASRDataSeg] = []
+            for idx, item in enumerate(raw_cues, 1):
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get("utterance_id") or "") or None
+                raw_wspan = item.get("word_span")
+                word_span: Optional[Tuple[int, int]] = (
+                    (int(raw_wspan[0]), int(raw_wspan[1]))
+                    if isinstance(raw_wspan, (list, tuple)) and len(raw_wspan) == 2
+                    else None
+                )
+                raw_zspan = item.get("zh_char_span")
+                zh_char_span: Optional[Tuple[int, int]] = (
+                    (int(raw_zspan[0]), int(raw_zspan[1]))
+                    if isinstance(raw_zspan, (list, tuple)) and len(raw_zspan) == 2
+                    else None
+                )
+                cue_words: Optional[List[ASRDataSeg]] = None
+                parent = utt_by_id.get(uid) if uid else None
+                if (
+                    parent is not None
+                    and parent.words is not None
+                    and word_span is not None
+                    and 0 <= word_span[0] < word_span[1] <= len(parent.words)
+                ):
+                    cue_words = list(parent.words[word_span[0] : word_span[1]])
+                cues.append(
+                    ASRDataSeg(
+                        text=str(item["original_subtitle"]),
+                        translated_text=str(item.get("translated_subtitle", "")),
+                        start_time=int(item["start_time"]),
+                        end_time=int(item["end_time"]),
+                        raw_text=str(item.get("raw_subtitle", "")),
+                        words=cue_words,
+                        utterance_id=uid,
+                        cue_id=str(item.get("cue_id") or f"c_{idx:04d}"),
+                        projection=str(item.get("projection") or "passthrough"),
+                        source_origin=str(item.get("source_origin") or "utterance_passthrough"),
+                        word_span=word_span,
+                        zh_char_span=zh_char_span,
+                    )
+                )
+            metadata: Dict[str, Any] = {}
+            for meta_key in (
+                "timing_clock",
+                "timing_state",
+                "time_unit",
+                "vad_boundary_policy",
+                "projection_config",
+                "display_timing_clock",
+                "display_timing_state",
+            ):
+                if meta_key in json_data:
+                    metadata[meta_key] = json_data[meta_key]
+            return ASRData(
+                cues,
+                utterances=utterances,
+                schema_version=int(json_data.get("schema_version", 2)),
+                metadata=metadata,
+            )
+
         segments = []
         for i in sorted(json_data.keys(), key=int):
             segment_data = json_data[i]

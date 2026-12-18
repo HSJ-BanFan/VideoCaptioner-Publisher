@@ -96,7 +96,12 @@ class SubtitleOptimizer:
             # 创建新segments
             new_segments = self._create_segments(asr_data.segments, optimized_dict)
 
-            return ASRData(new_segments)
+            return ASRData(
+                new_segments,
+                utterances=asr_data.utterances,
+                schema_version=asr_data.schema_version,
+                metadata=asr_data.metadata,
+            )
 
         except Exception as e:
             logger.error(f"Optimization failed: {str(e)}")
@@ -380,11 +385,85 @@ class SubtitleOptimizer:
             return optimized
 
     @staticmethod
+    def build_optimized_word_mapping(
+        acoustic_words: Optional[List[ASRDataSeg]],
+        optimized_text: str,
+        min_similarity: float = 0.70,
+    ) -> Optional[List[Tuple[int, int]]]:
+        """Map each whitespace/CJK token in ``optimized_text`` back to ``[w_start, w_end)`` in ``acoustic_words``.
+
+        Keeps original acoustic ``words[]`` immutable while preserving deterministic traceability
+        when optimization fixes spellings, punctuation, or removes filler words.
+        """
+        if not acoustic_words or not optimized_text or not optimized_text.strip():
+            return None
+        from ..split.sentence_grouper import _extract_skeleton
+
+        raw_chars: List[str] = []
+        raw_word_idx: List[int] = []
+        for w_idx, w_seg in enumerate(acoustic_words):
+            w_chars, _ = _extract_skeleton(w_seg.text)
+            raw_chars.extend(w_chars)
+            raw_word_idx.extend([w_idx] * len(w_chars))
+
+        opt_tokens = optimized_text.strip().split()
+        if not opt_tokens or not raw_chars:
+            return None
+
+        opt_chars: List[str] = []
+        token_skel_spans: List[Tuple[int, int]] = []
+        for tok in opt_tokens:
+            t_chars, _ = _extract_skeleton(tok)
+            start = len(opt_chars)
+            opt_chars.extend(t_chars)
+            token_skel_spans.append((start, len(opt_chars)))
+
+        if not opt_chars:
+            return None
+
+        matcher = difflib.SequenceMatcher(None, raw_chars, opt_chars, autojunk=False)
+        matched = sum(b.size for b in matcher.get_matching_blocks())
+        similarity = (2.0 * matched) / (len(raw_chars) + len(opt_chars))
+        if similarity < min_similarity:
+            return None
+
+        opt_to_raw: List[int] = [0] * len(opt_chars)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                for off in range(j2 - j1):
+                    opt_to_raw[j1 + off] = i1 + off
+            elif tag == "replace":
+                r_span = max(1, i2 - i1)
+                o_span = max(1, j2 - j1)
+                for off in range(j2 - j1):
+                    mapped = i1 + int(off * r_span / o_span)
+                    opt_to_raw[j1 + off] = min(max(0, mapped), len(raw_chars) - 1)
+            elif tag == "insert":
+                mapped = min(max(0, i1 - 1), len(raw_chars) - 1)
+                for off in range(j2 - j1):
+                    opt_to_raw[j1 + off] = mapped
+
+        mapping: List[Tuple[int, int]] = []
+        last_w = 0
+        total_w = len(acoustic_words)
+        for s_idx, e_idx in token_skel_spans:
+            if s_idx >= e_idx:
+                mapping.append((last_w, min(total_w, last_w + 1)))
+                continue
+            w_lo = raw_word_idx[opt_to_raw[s_idx]]
+            w_hi = raw_word_idx[opt_to_raw[e_idx - 1]] + 1
+            if w_hi <= w_lo:
+                w_hi = min(total_w, w_lo + 1)
+            mapping.append((w_lo, w_hi))
+            last_w = w_lo
+        return mapping
+
+    @staticmethod
     def _create_segments(
         original_segments: List[ASRDataSeg],
         optimized_dict: Dict[str, str],
     ) -> List[ASRDataSeg]:
-        """从优化字典创建新的ASRDataSeg列表（保留原始ASR识别证据）
+        """从优化字典创建新的ASRDataSeg列表（保留原始ASR识别证据与声学词锚点）
 
         Args:
             original_segments: 原始Subtitle segment列表
@@ -393,16 +472,35 @@ class SubtitleOptimizer:
         Returns:
             新的Subtitle segment列表
         """
-        return [
-            ASRDataSeg(
-                text=optimized_dict.get(str(i), seg.text),
-                start_time=seg.start_time,
-                end_time=seg.end_time,
-                translated_text=seg.translated_text,
-                raw_text=seg.raw_text or seg.text,
+        result: List[ASRDataSeg] = []
+        for i, seg in enumerate(original_segments, 1):
+            new_text = optimized_dict.get(str(i), seg.text)
+            preserved_words = list(seg.words) if seg.words is not None else None
+            opt_map = (
+                SubtitleOptimizer.build_optimized_word_mapping(preserved_words, new_text)
+                if preserved_words is not None
+                else seg.optimized_word_map
             )
-            for i, seg in enumerate(original_segments, 1)
-        ]
+            result.append(
+                ASRDataSeg(
+                    text=new_text,
+                    start_time=seg.start_time,
+                    end_time=seg.end_time,
+                    translated_text=seg.translated_text,
+                    raw_text=seg.raw_text or seg.text,
+                    words=preserved_words,
+                    utterance_id=seg.utterance_id,
+                    cue_id=seg.cue_id,
+                    vad_silence_after_ms=seg.vad_silence_after_ms,
+                    is_sentence_end=seg.is_sentence_end,
+                    projection=seg.projection,
+                    source_origin=seg.source_origin,
+                    word_span=seg.word_span,
+                    zh_char_span=seg.zh_char_span,
+                    optimized_word_map=opt_map,
+                )
+            )
+        return result
 
     def stop(self) -> None:
         """停止优化器并清理资源"""
