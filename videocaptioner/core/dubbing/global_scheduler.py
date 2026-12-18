@@ -30,6 +30,9 @@ class ScheduleGroupInput:
     min_rate: Optional[float] = None
     max_rate: Optional[float] = None
     soft_max_rate: Optional[float] = None
+    start_weight: Optional[float] = None
+    max_natural_gap_after_ms: Optional[int] = None
+    w_gap_after: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,18 @@ class GlobalScheduleResult:
     infeasible_reason: Optional[str] = None
     minimum_required_timeline_end_ms: Optional[int] = None
     timeline_end_ms: Optional[int] = None
+    # ADMM termination diagnostics. ``feasible`` only describes whether the
+    # projected integer schedule satisfies its constraints; ``converged``
+    # reports whether the ADMM loop met its stopping criterion before
+    # ``max_iter``. ``final_primal_residual`` is the primal max-residual in
+    # seconds; ``final_dual_residual`` is the stopping-condition proxy
+    # ``rho * dual_step`` (tracked only when a continuation gap penalty enables
+    # dual checking). These are termination diagnostics, not a full KKT
+    # optimality certificate.
+    converged: bool = False
+    termination_reason: Optional[str] = None
+    final_primal_residual: Optional[float] = None
+    final_dual_residual: Optional[float] = None
 
 
 @dataclass
@@ -560,6 +575,9 @@ def _evaluate_objective(
     soft_rates: Optional[np.ndarray] = None,
     soft_active: Optional[np.ndarray] = None,
     smooth_weights: Optional[np.ndarray] = None,
+    start_weights: Optional[np.ndarray] = None,
+    w_gap_after: Optional[np.ndarray] = None,
+    max_natural_gaps_ms: Optional[np.ndarray] = None,
 ) -> float:
     starts_s = starts_ms / _SCALE_MS
     durations_s = durations_ms / _SCALE_MS
@@ -568,7 +586,10 @@ def _evaluate_objective(
     base_s = base_durations_ms / _SCALE_MS
     end_delta = starts_s + durations_s - source_ends_s
     rates = durations_s / base_s
-    value = params.w_start * float(np.sum((starts_s - source_starts_s) ** 2))
+    if start_weights is not None:
+        value = float(np.sum(start_weights * ((starts_s - source_starts_s) ** 2)))
+    else:
+        value = params.w_start * float(np.sum((starts_s - source_starts_s) ** 2))
     value += params.w_end * float(np.sum(end_delta**2))
     value += params.w_overrun * float(np.sum(np.maximum(0.0, end_delta) ** 2))
     value += params.w_rate * float(np.sum((rates - 1.0) ** 2))
@@ -579,6 +600,15 @@ def _evaluate_objective(
             else np.full(len(rates) - 1, params.w_smooth, dtype=np.float64)
         )
         value += float(np.sum(weights * (rates[1:] - rates[:-1]) ** 2))
+        if (
+            w_gap_after is not None
+            and max_natural_gaps_ms is not None
+            and bool(np.any(w_gap_after[:-1] > 0.0))
+        ):
+            actual_gaps_s = starts_s[1:] - starts_s[:-1] - durations_s[:-1]
+            max_natural_s = max_natural_gaps_ms[:-1] / _SCALE_MS
+            excess_gap_s = np.maximum(0.0, actual_gaps_s - max_natural_s)
+            value += float(np.sum(w_gap_after[:-1] * (excess_gap_s**2)))
     if (
         (params.w_soft_speed > 0.0 or params.w_soft_speed_l1 > 0.0)
         and soft_rates is not None
@@ -686,6 +716,10 @@ def solve_global_schedule(
             max_constraint_violation_ms=0.0,
             solve_ms=round((time.perf_counter() - started) * 1000.0, 3),
             timeline_end_ms=params.timeline_end_ms,
+            converged=True,
+            termination_reason="empty",
+            final_primal_residual=0.0,
+            final_dual_residual=0.0,
         )
 
     count = len(groups)
@@ -700,6 +734,42 @@ def solve_global_schedule(
             raise ValueError(f"group {group.group_id} base_duration_ms must be positive")
         if int(group.min_gap_after_ms) < 0:
             raise ValueError(f"group {group.group_id} min_gap_after_ms must be non-negative")
+        if group.start_weight is not None and (
+            not math.isfinite(group.start_weight) or group.start_weight < 0
+        ):
+            raise ValueError(f"group {group.group_id} start_weight must be finite and non-negative")
+        if not math.isfinite(group.w_gap_after) or group.w_gap_after < 0:
+            raise ValueError(f"group {group.group_id} w_gap_after must be finite and non-negative")
+        if group.max_natural_gap_after_ms is not None and int(group.max_natural_gap_after_ms) < 0:
+            raise ValueError(
+                f"group {group.group_id} max_natural_gap_after_ms must be non-negative"
+            )
+
+    start_weights = np.array(
+        [
+            params.w_start if g.start_weight is None else float(g.start_weight)
+            for g in groups
+        ],
+        dtype=np.float64,
+    )
+    w_gap_after = np.array(
+        [
+            float(g.w_gap_after) if g.max_natural_gap_after_ms is not None else 0.0
+            for g in groups
+        ],
+        dtype=np.float64,
+    )
+    w_gap_after[-1] = 0.0
+    max_natural_gaps_ms = np.array(
+        [
+            max(int(gaps[index]), int(g.max_natural_gap_after_ms))
+            if g.max_natural_gap_after_ms is not None
+            else int(gaps[index])
+            for index, g in enumerate(groups)
+        ],
+        dtype=np.float64,
+    )
+    has_gap_penalty = count > 1 and bool(np.any(w_gap_after[:-1] > 0.0))
 
     min_rates = np.array(
         [
@@ -805,6 +875,8 @@ def solve_global_schedule(
             infeasible_reason=reason,
             minimum_required_timeline_end_ms=total_minimum,
             timeline_end_ms=timeline_end,
+            converged=False,
+            termination_reason="infeasible_timeline",
         )
 
     scale = _SCALE_MS
@@ -842,15 +914,16 @@ def solve_global_schedule(
         smooth_weights = np.zeros(max(0, count - 1), dtype=np.float64)
 
     rate_curvature = float(np.mean(1.0 / (base_s**2)))
+    max_w_start = float(np.max(start_weights))
     overrun_stiffness = min(
         0.5 * params.w_overrun,
-        params.w_start + params.w_rate,
+        max_w_start + params.w_rate,
     )
     rho = max(
         1e-3,
         4.0
         * (
-            params.w_start
+            max_w_start
             + params.w_end
             + params.w_rate
             + overrun_stiffness
@@ -863,11 +936,11 @@ def solve_global_schedule(
     rhs_t = np.zeros(count, dtype=np.float64)
     rhs_l = np.zeros(count, dtype=np.float64)
 
-    diag[:, 0, 0] += 2.0 * (params.w_start + params.w_end)
+    diag[:, 0, 0] += 2.0 * (start_weights + params.w_end)
     diag[:, 0, 1] += 2.0 * params.w_end
     diag[:, 1, 0] += 2.0 * params.w_end
     diag[:, 1, 1] += 2.0 * params.w_end + 2.0 * params.w_rate / (base_s**2)
-    rhs_t += 2.0 * params.w_start * source_starts_s + 2.0 * params.w_end * source_ends_s
+    rhs_t += 2.0 * start_weights * source_starts_s + 2.0 * params.w_end * source_ends_s
     rhs_l += 2.0 * params.w_end * source_ends_s + 2.0 * params.w_rate / base_s
 
     if params.w_smooth > 0 and count > 1:
@@ -910,9 +983,23 @@ def solve_global_schedule(
     u_start_boundary = 0.0
     u_end_boundary = 0.0
     hinge_scale = rho / (rho + 2.0 * params.w_overrun)
+    allow_slack_s = (
+        np.maximum(0.0, (max_natural_gaps_ms[:-1] - gaps[:-1]) / scale)
+        if count > 1
+        else np.zeros(0, dtype=np.float64)
+    )
+    gap_scale = (
+        rho / (rho + 2.0 * w_gap_after[:-1])
+        if count > 1
+        else np.zeros(0, dtype=np.float64)
+    )
 
     x = np.column_stack((t0, l0))
     iterations = 0
+    converged = False
+    termination_reason = "max_iter"
+    final_primal: Optional[float] = None
+    final_dual: Optional[float] = None
     for iteration in range(params.max_iter):
         iterations = iteration + 1
         rt = rhs_t.copy()
@@ -937,20 +1024,40 @@ def solve_global_schedule(
         durations_s = x[:, 1]
 
         primal = 0.0
+        dual_step = 0.0
         if count > 1:
+            prev_z_slack = z_slack if has_gap_penalty else None
             nonoverlap = starts_s[1:] - starts_s[:-1] - durations_s[:-1] - gaps_s[:-1]
             relaxed = _OVER_RELAXATION * nonoverlap + (1.0 - _OVER_RELAXATION) * z_slack
-            z_slack = np.maximum(0.0, relaxed + u_slack)
+            slack_target = relaxed + u_slack
+            if has_gap_penalty:
+                z_slack = np.where(
+                    slack_target <= 0.0,
+                    0.0,
+                    np.where(
+                        slack_target <= allow_slack_s,
+                        slack_target,
+                        allow_slack_s + (slack_target - allow_slack_s) * gap_scale,
+                    ),
+                )
+                assert prev_z_slack is not None
+                dual_step = max(dual_step, float(np.max(np.abs(z_slack - prev_z_slack))))
+            else:
+                z_slack = np.maximum(0.0, slack_target)
             u_slack += relaxed - z_slack
             primal = max(primal, float(np.max(np.abs(nonoverlap - z_slack))))
 
+        prev_z_hinge = z_hinge if has_gap_penalty else None
         hinge = starts_s + durations_s - source_ends_s
         relaxed = _OVER_RELAXATION * hinge + (1.0 - _OVER_RELAXATION) * z_hinge
         target = relaxed + u_hinge
         z_hinge = np.where(target > 0.0, target * hinge_scale, target)
+        if prev_z_hinge is not None:
+            dual_step = max(dual_step, float(np.max(np.abs(z_hinge - prev_z_hinge))))
         u_hinge += relaxed - z_hinge
         primal = max(primal, float(np.max(np.abs(hinge - z_hinge))))
 
+        prev_z_box = z_box if has_gap_penalty else None
         relaxed = _OVER_RELAXATION * durations_s + (1.0 - _OVER_RELAXATION) * z_box
         box_target = relaxed + u_box
         if bool(np.any(soft_active)):
@@ -965,6 +1072,8 @@ def solve_global_schedule(
                 box_target,
             )
         z_box = np.clip(box_target, minimums_s, maximums_s)
+        if prev_z_box is not None:
+            dual_step = max(dual_step, float(np.max(np.abs(z_box - prev_z_box))))
         u_box += relaxed - z_box
         primal = max(primal, float(np.max(np.abs(durations_s - z_box))))
 
@@ -983,7 +1092,13 @@ def solve_global_schedule(
             u_end_boundary += relaxed - z_end_boundary
             primal = max(primal, abs(end_value - z_end_boundary))
 
-        if primal < params.tol:
+        final_primal = primal
+        final_dual = rho * dual_step
+        if final_primal < params.tol and (
+            not has_gap_penalty or final_dual < 10.0 * params.tol
+        ):
+            converged = True
+            termination_reason = "converged"
             break
 
     durations_int = np.clip(
@@ -1035,6 +1150,9 @@ def solve_global_schedule(
         soft_rates=soft_rates,
         soft_active=soft_active,
         smooth_weights=smooth_weights,
+        start_weights=start_weights,
+        w_gap_after=w_gap_after,
+        max_natural_gaps_ms=max_natural_gaps_ms,
     )
     scheduled: list[ScheduledGroup] = []
     for index, group in enumerate(groups):
@@ -1060,4 +1178,8 @@ def solve_global_schedule(
         solve_ms=round((time.perf_counter() - started) * 1000.0, 3),
         minimum_required_timeline_end_ms=total_minimum,
         timeline_end_ms=timeline_end,
+        converged=converged,
+        termination_reason=termination_reason,
+        final_primal_residual=final_primal,
+        final_dual_residual=final_dual,
     )

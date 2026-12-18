@@ -12,6 +12,7 @@ from videocaptioner.core.dubbing.pause_aware import (
     compute_adaptive_pause_gap_ms,
     extract_source_speech_mask,
     has_acoustic_silence_barrier,
+    longest_boundary_silence_ms,
     refine_segments_with_speech_mask,
     resolve_vad_method,
 )
@@ -263,3 +264,12 @@ def test_pipeline_pause_aware_grouping_uses_mocked_speech_mask(tmp_path, monkeyp
     assert stats["adaptive_pause_gap_ms"] == 350
     assert stats["silence_barrier_breaks"] >= 1
     assert stats["refine_stats"]["segments_total"] == 2
+
+
+def test_longest_boundary_silence_ms_measures_contiguous_non_speech_run():
+    mask = np.ones(100, dtype=bool)
+    mask[30:37] = False
+    assert longest_boundary_silence_ms(mask, 1000, 1200, frame_ms=32.0) == 7 * 32.0
+    assert longest_boundary_silence_ms(np.ones(100, dtype=bool), 1000, 1200, frame_ms=32.0) == 0.0
+    assert longest_boundary_silence_ms(np.zeros(0, dtype=bool), 1000, 1200, frame_ms=32.0) == 0.0
+

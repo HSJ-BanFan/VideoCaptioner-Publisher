@@ -242,6 +242,42 @@ def compute_adaptive_pause_gap_ms(
     return int(round(min(max(median_gap, min_gap_ms), max_gap_ms)))
 
 
+def longest_boundary_silence_ms(
+    speech_mask: np.ndarray,
+    left_end_ms: int,
+    right_start_ms: int,
+    *,
+    frame_ms: float = 32.0,
+    boundary_lookback_ms: int = 160,
+    boundary_lookahead_ms: int = 160,
+) -> float:
+    """Return the longest contiguous non-speech run (ms) across a segment boundary."""
+    if frame_ms <= 0:
+        raise ValueError("frame_ms must be positive")
+    mask = np.asarray(speech_mask, dtype=bool)
+    if len(mask) == 0:
+        return 0.0
+    region_start_ms = max(0, int(left_end_ms) - boundary_lookback_ms)
+    region_end_ms = int(right_start_ms) + boundary_lookahead_ms
+    if region_end_ms <= region_start_ms:
+        return 0.0
+    start_idx = max(0, int(math.floor(region_start_ms / frame_ms)))
+    end_idx = min(len(mask), int(math.ceil(region_end_ms / frame_ms)))
+    if start_idx >= end_idx:
+        return 0.0
+    region = mask[start_idx:end_idx]
+    longest = 0
+    current = 0
+    for is_speech in region:
+        if not bool(is_speech):
+            current += 1
+            if current > longest:
+                longest = current
+        else:
+            current = 0
+    return float(longest * frame_ms)
+
+
 def has_acoustic_silence_barrier(
     speech_mask: np.ndarray,
     left_end_ms: int,
@@ -253,27 +289,14 @@ def has_acoustic_silence_barrier(
     boundary_lookahead_ms: int = 160,
 ) -> bool:
     """Return True when the boundary region contains a contiguous silence run."""
-    if frame_ms <= 0:
-        raise ValueError("frame_ms must be positive")
-    mask = np.asarray(speech_mask, dtype=bool)
-    if len(mask) == 0:
-        return False
-    region_start_ms = max(0, int(left_end_ms) - boundary_lookback_ms)
-    region_end_ms = int(right_start_ms) + boundary_lookahead_ms
-    if region_end_ms <= region_start_ms:
-        return False
-    start_idx = max(0, int(math.floor(region_start_ms / frame_ms)))
-    end_idx = min(len(mask), int(math.ceil(region_end_ms / frame_ms)))
-    if start_idx >= end_idx:
-        return False
-    region = mask[start_idx:end_idx]
-    longest = 0
-    current = 0
-    for is_speech in region:
-        if not bool(is_speech):
-            current += 1
-            if current > longest:
-                longest = current
-        else:
-            current = 0
-    return longest * frame_ms >= min_silence_ms
+    return (
+        longest_boundary_silence_ms(
+            speech_mask,
+            left_end_ms,
+            right_start_ms,
+            frame_ms=frame_ms,
+            boundary_lookback_ms=boundary_lookback_ms,
+            boundary_lookahead_ms=boundary_lookahead_ms,
+        )
+        >= min_silence_ms
+    )

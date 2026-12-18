@@ -166,6 +166,15 @@ def _build_dubbing_config(config: dict, speaker_profiles: dict[str, SpeakerProfi
             get(config, "dubbing.global_qp_smooth_pause_decay_ms", 1000.0)
         ),
         global_qp_native_deadzone=float(get(config, "dubbing.global_qp_native_deadzone", 0.12)),
+        global_qp_w_continuation_gap=float(
+            get(config, "dubbing.global_qp_w_continuation_gap", 3.5)
+        ),
+        global_qp_continuation_start_weight=float(
+            get(config, "dubbing.global_qp_continuation_start_weight", 0.35)
+        ),
+        global_qp_continuation_gap_pad_ms=int(
+            get(config, "dubbing.global_qp_continuation_gap_pad_ms", 260)
+        ),
         pilot_speed_calibration=bool(get(config, "dubbing.pilot_speed_calibration", False)),
         pilot_sample_size=int(get(config, "dubbing.pilot_sample_size", 20)),
         pilot_target_occupancy=float(get(config, "dubbing.pilot_target_occupancy", 0.88)),

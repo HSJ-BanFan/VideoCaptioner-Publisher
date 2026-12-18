@@ -41,6 +41,7 @@ from .pause_aware import (
     compute_adaptive_pause_gap_ms,
     extract_source_speech_mask,
     has_acoustic_silence_barrier,
+    longest_boundary_silence_ms,
     refine_segments_with_speech_mask,
     resolve_vad_method,
 )
@@ -55,6 +56,33 @@ from .subtitle_parser import load_dubbing_segments
 ProgressCallback = Callable[[int, str], None]
 
 _OPEN_END_CHARS = set("的得从在把被向给往于和与及或而但并让将由按比")
+_EN_OPEN_END_WORDS = frozenset(
+    {
+        "a", "an", "the", "of", "to", "in", "for", "with", "on", "at", "from", "by",
+        "about", "into", "onto", "over", "under", "between", "among", "through",
+        "across", "against", "toward", "towards", "without", "within", "that",
+        "which", "who", "whom", "whose", "where", "when", "while", "if", "because",
+        "although", "though", "unless", "until", "since", "than", "as", "and", "or",
+        "but", "nor", "is", "are", "was", "were", "be", "been", "being", "have",
+        "has", "had", "do", "does", "did", "can", "could", "will", "would", "shall",
+        "should", "may", "might", "must", "my", "your", "his", "her", "its", "our",
+        "their", "this", "these", "those", "very", "quite", "really", "not",
+    }
+)
+_EN_PREDICATE_START_WORDS = frozenset(
+    {
+        "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did",
+        "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+    }
+)
+_EN_CORRELATIVE_PAIRS: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = (
+    (re.compile(r"\bbetween\b", re.IGNORECASE), frozenset({"and"})),
+    (re.compile(r"\bboth\b", re.IGNORECASE), frozenset({"and"})),
+    (re.compile(r"\beither\b", re.IGNORECASE), frozenset({"or"})),
+    (re.compile(r"\bneither\b", re.IGNORECASE), frozenset({"nor"})),
+    (re.compile(r"\bnot\s+only\b", re.IGNORECASE), frozenset({"but"})),
+)
 _TRAILING_CLOSERS = "\"'”’）)]】》」』"
 _PUNC_END = tuple("，。！？；：、—…,.!?;:-")
 _SENTENCE_END = (".", "?", "!", "。", "！", "？")
@@ -115,6 +143,137 @@ def _spoken_units(text: str) -> float:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin_words = len(re.findall(r"[A-Za-z0-9]+", text))
     return cjk + latin_words * 1.5
+
+
+def _en_words_lower(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z']+", text.lower())
+
+
+def _boundary_split_cost(
+    left: DubbingSegment,
+    right: DubbingSegment,
+    *,
+    speech_mask: Optional[np.ndarray] = None,
+    frame_ms: float = 32.0,
+) -> float:
+    """Score splitting a long continuous sentence between ``left`` and ``right`` (lower is better)."""
+    src_l = (left.source_text or "").strip()
+    src_r = (right.source_text or "").strip()
+    zh_l = left.text_for_tts.strip()
+    src_cp = _ends_with_clause_punct(src_l)
+    zh_cp = _ends_with_clause_punct(zh_l)
+    if src_cp:
+        cost = 0.0
+    elif zh_cp:
+        cost = 18.0
+    else:
+        cost = 30.0
+
+    if not src_cp and src_l and src_r:
+        wl = _en_words_lower(src_l)
+        wr = _en_words_lower(src_r)
+        if wl and wl[-1] in _EN_OPEN_END_WORDS:
+            cost += 25.0
+        if wr and wr[0] in _EN_PREDICATE_START_WORDS:
+            cost += 20.0
+        if wr:
+            first_r = wr[0]
+            for pattern, partners in _EN_CORRELATIVE_PAIRS:
+                if first_r in partners and pattern.search(src_l):
+                    cost += 20.0
+                    break
+    if zh_l and zh_l[-1] in _OPEN_END_CHARS:
+        cost += 25.0
+
+    if speech_mask is not None:
+        sil_ms = longest_boundary_silence_ms(
+            speech_mask,
+            int(left.end_ms),
+            int(right.start_ms),
+            frame_ms=frame_ms,
+        )
+    else:
+        sil_ms = float(max(0, int(right.start_ms) - int(left.end_ms)))
+    if sil_ms <= 0.0:
+        cost += 6.0
+    else:
+        cost -= min(6.0, sil_ms / 40.0)
+    return cost
+
+
+def _partition_long_sentence_span(
+    span_segs: list[DubbingSegment],
+    *,
+    max_span_ms: int,
+    max_units: float,
+    speech_mask: Optional[np.ndarray] = None,
+    frame_ms: float = 32.0,
+) -> list[list[DubbingSegment]]:
+    """Partition an over-limit continuous sentence span via exact DP.
+
+    Preserves clean source clause boundaries, avoids splitting tight English/Chinese
+    phrases (e.g. correlative ``between A and B`` or subject-predicate pairs),
+    prefers real acoustic breaths, and avoids overloaded/orphan tail fragments.
+    """
+    k = len(span_segs)
+    if k <= 1:
+        return [span_segs] if span_segs else []
+    total_span = int(span_segs[-1].end_ms) - int(span_segs[0].start_ms)
+    unit_list = [_spoken_units(seg.text_for_tts) for seg in span_segs]
+    total_units = sum(unit_list)
+    if total_span <= max_span_ms and total_units <= max_units:
+        return [span_segs]
+
+    min_groups = max(
+        2,
+        math.ceil(max(1, total_span) / max(1, max_span_ms)),
+        math.ceil(max(0.0, total_units) / max(1.0, max_units)),
+    )
+    ideal_dur = total_span / min_groups
+    boundary_costs = [
+        _boundary_split_cost(
+            span_segs[idx],
+            span_segs[idx + 1],
+            speech_mask=speech_mask,
+            frame_ms=frame_ms,
+        )
+        for idx in range(k - 1)
+    ]
+
+    dp = [float("inf")] * (k + 1)
+    prev = [-1] * (k + 1)
+    dp[0] = 0.0
+    for j in range(1, k + 1):
+        units_acc = 0.0
+        for i in range(j - 1, -1, -1):
+            units_acc += unit_list[i]
+            dur_ms = int(span_segs[j - 1].end_ms) - int(span_segs[i].start_ms)
+            if j - 1 > i and (dur_ms > max_span_ms or units_acc > max_units):
+                break
+            dur_s = max(0.1, dur_ms / 1000.0)
+            density = units_acc / dur_s
+            group_cost = 10.0
+            if density > 5.2:
+                group_cost += 18.0 * ((density - 5.2) ** 2)
+            if dur_ms < 2400:
+                group_cost += 6.0 * (((2400 - dur_ms) / 1000.0) ** 2)
+            group_cost += 0.15 * (((dur_ms - ideal_dur) / 1000.0) ** 2)
+            split_cost = boundary_costs[i - 1] if i > 0 else 0.0
+            candidate = dp[i] + group_cost + split_cost
+            if candidate < dp[j]:
+                dp[j] = candidate
+                prev[j] = i
+
+    groups: list[list[DubbingSegment]] = []
+    cursor = k
+    while cursor > 0:
+        start = prev[cursor]
+        if start < 0:
+            start = cursor - 1
+        groups.append(span_segs[start:cursor])
+        cursor = start
+    groups.reverse()
+    return groups
 
 
 def estimate_provider_rate_gain_beta(
@@ -373,6 +532,24 @@ class DubbingPipeline:
             or config.global_qp_native_deadzone >= 1.0
         ):
             raise ValueError("global_qp_native_deadzone must be in [0, 1)")
+        if (
+            not math.isfinite(config.global_qp_w_continuation_gap)
+            or config.global_qp_w_continuation_gap < 0
+        ):
+            raise ValueError(
+                "global_qp_w_continuation_gap must be finite and non-negative"
+            )
+        if (
+            not math.isfinite(config.global_qp_continuation_start_weight)
+            or config.global_qp_continuation_start_weight < 0
+        ):
+            raise ValueError(
+                "global_qp_continuation_start_weight must be finite and non-negative"
+            )
+        if config.global_qp_continuation_gap_pad_ms < 0:
+            raise ValueError(
+                "global_qp_continuation_gap_pad_ms must be non-negative"
+            )
         if config.pilot_sample_size < 1:
             raise ValueError("pilot_sample_size must be at least 1")
         if (
@@ -700,76 +877,82 @@ class DubbingPipeline:
                 barrier_boundaries.add((id(left), id(right)))
             return blocked
 
-        # Level 1: Build atomic clause runs so mid-clause breaks are never split
-        clause_runs: list[list[DubbingSegment]] = []
-        cur_run: list[DubbingSegment] = []
+        # Split into hard-bounded sentence/pause spans first
+        hard_spans: list[list[DubbingSegment]] = []
+        cur_span: list[DubbingSegment] = []
         for idx, seg in enumerate(segments):
-            cur_run.append(seg)
+            cur_span.append(seg)
             if idx == len(segments) - 1:
-                clause_runs.append(cur_run)
+                hard_spans.append(cur_span)
                 break
             nxt = segments[idx + 1]
             gap = nxt.start_ms - seg.end_ms
-            run_span = nxt.end_ms - cur_run[0].start_ms
-            boundary_ref = (seg.source_text or seg.text_for_tts).strip()
-            run_limit = max(7500, continuation_span) if seg.source_text else 7500
             if (
                 not self._same_voice_identity(seg, nxt)
                 or gap >= gap_threshold
                 or acoustic_barrier(seg, nxt)
-                or _ends_with_clause_punct(boundary_ref)
-                or (not seg.source_text and _ends_with_clause_punct(seg.text_for_tts))
-                or ending_punctuation(seg.text_for_tts) in {"?", "!", "？", "！"}
-                or run_span > run_limit
-                or sum(_spoken_units(s.text_for_tts) for s in cur_run + [nxt]) > 70
+                or _source_sentence_ends(seg)
             ):
-                clause_runs.append(cur_run)
-                cur_run = []
+                hard_spans.append(cur_span)
+                cur_span = []
 
-        # Level 2: Merge adjacent clause runs within the same sentence up to bounded span/units
         raw_groups: list[list[DubbingSegment]] = []
-        cur_grp: list[DubbingSegment] = []
-
-        for run in clause_runs:
-            if not cur_grp:
-                cur_grp = list(run)
+        dp_mask = speech_mask if pause_aware_active else None
+        for span in hard_spans:
+            if any(s.source_text for s in span):
+                raw_groups.extend(
+                    _partition_long_sentence_span(
+                        span,
+                        max_span_ms=continuation_span,
+                        max_units=70.0,
+                        speech_mask=dp_mask,
+                        frame_ms=32.0,
+                    )
+                )
                 continue
 
-            prev_last = cur_grp[-1]
-            run_first = run[0]
-            gap = run_first.start_ms - prev_last.end_ms
-            combined_span = run[-1].end_ms - cur_grp[0].start_ms
-            combined_units = sum(_spoken_units(x.text_for_tts) for x in cur_grp) + sum(
-                _spoken_units(x.text_for_tts) for x in run
-            )
-            run_dur = run[-1].end_ms - run[0].start_ms
-            run_end_ref = (run[-1].source_text or run[-1].text_for_tts).strip()
-            is_short_closer = (
-                _ends_with_sentence_punct(run_end_ref)
-                or _ends_with_sentence_punct(run[-1].text_for_tts)
-            ) and run_dur <= 1200
+            # Target-only subtitle span without source_text: preserve two-level clause grouping
+            clause_runs: list[list[DubbingSegment]] = []
+            cur_run: list[DubbingSegment] = []
+            for idx, seg in enumerate(span):
+                cur_run.append(seg)
+                if idx == len(span) - 1:
+                    clause_runs.append(cur_run)
+                    break
+                nxt = span[idx + 1]
+                run_span = nxt.end_ms - cur_run[0].start_ms
+                if (
+                    _ends_with_clause_punct(seg.text_for_tts)
+                    or ending_punctuation(seg.text_for_tts) in {"?", "!", "？", "！"}
+                    or run_span > 7500
+                    or sum(_spoken_units(s.text_for_tts) for s in cur_run + [nxt]) > 70
+                ):
+                    clause_runs.append(cur_run)
+                    cur_run = []
 
-            allowed_span = max_dur + 800 if is_short_closer else max_dur
-            allowed_units = 40.0 if is_short_closer else 35.0
-            if prev_last.source_text and not _source_sentence_ends(prev_last):
-                allowed_span = max(allowed_span, continuation_span)
-                allowed_units = 70.0
-
-            if (
-                not self._same_voice_identity(prev_last, run_first)
-                or gap >= gap_threshold
-                or acoustic_barrier(prev_last, run_first)
-                or _source_sentence_ends(prev_last)
-                or combined_span > allowed_span
-                or combined_units > allowed_units
-            ):
+            cur_grp: list[DubbingSegment] = []
+            for run in clause_runs:
+                if not cur_grp:
+                    cur_grp = list(run)
+                    continue
+                combined_span = run[-1].end_ms - cur_grp[0].start_ms
+                combined_units = sum(_spoken_units(x.text_for_tts) for x in cur_grp) + sum(
+                    _spoken_units(x.text_for_tts) for x in run
+                )
+                run_dur = run[-1].end_ms - run[0].start_ms
+                is_short_closer = (
+                    _ends_with_sentence_punct(run[-1].text_for_tts)
+                    and run_dur <= 1200
+                )
+                allowed_span = max_dur + 800 if is_short_closer else max_dur
+                allowed_units = 40.0 if is_short_closer else 35.0
+                if combined_span > allowed_span or combined_units > allowed_units:
+                    raw_groups.append(cur_grp)
+                    cur_grp = list(run)
+                else:
+                    cur_grp.extend(run)
+            if cur_grp:
                 raw_groups.append(cur_grp)
-                cur_grp = list(run)
-            else:
-                cur_grp.extend(run)
-
-        if cur_grp:
-            raw_groups.append(cur_grp)
 
         return (
             [
@@ -1226,8 +1409,108 @@ class DubbingPipeline:
         return calibration.calibrated_speed, stats
 
     @staticmethod
-    def _schedule_result_stats(result: GlobalScheduleResult) -> dict[str, Any]:
+    def _solve_attempt_stats(
+        result: GlobalScheduleResult, *, attempt: int, max_iter: int
+    ) -> dict[str, Any]:
         return {
+            "attempt": attempt,
+            "max_iter": int(max_iter),
+            "feasible": result.feasible,
+            "iterations": result.iterations,
+            "converged": result.converged,
+            "termination_reason": result.termination_reason,
+            "objective_value": result.objective_value,
+            "max_constraint_violation_ms": result.max_constraint_violation_ms,
+            "final_primal_residual": result.final_primal_residual,
+            "final_dual_residual": result.final_dual_residual,
+            "solve_ms": result.solve_ms,
+        }
+
+    @staticmethod
+    def _solve_global_schedule_bounded(
+        inputs: list[ScheduleGroupInput],
+        params: GlobalScheduleParams,
+    ) -> tuple[GlobalScheduleResult, list[dict[str, Any]], int, Optional[str]]:
+        """One solve, plus a single 4x-budget retry only for feasible max_iter exhaustion.
+
+        Returns ``(result, attempts, adopted_attempt, retry_rejected_reason)`` where
+        ``result`` is the adopted solution and ``adopted_attempt`` is its 1-based
+        attempt index.
+        """
+        first = solve_global_schedule(inputs, params)
+        attempts = [
+            DubbingPipeline._solve_attempt_stats(
+                first, attempt=1, max_iter=params.max_iter
+            )
+        ]
+        if not (
+            first.feasible
+            and first.termination_reason == "max_iter"
+            and params.max_iter > 0
+        ):
+            return first, attempts, 1, None
+        retry_params = replace(params, max_iter=params.max_iter * 4)
+        retry = solve_global_schedule(inputs, retry_params)
+        attempts.append(
+            DubbingPipeline._solve_attempt_stats(
+                retry, attempt=2, max_iter=retry_params.max_iter
+            )
+        )
+        if retry.feasible and retry.max_constraint_violation_ms <= 0.0:
+            return retry, attempts, 2, None
+        rejected_reason = "infeasible" if not retry.feasible else "constraint_violation"
+        return first, attempts, 1, rejected_reason
+
+    @staticmethod
+    def _unconverged_schedule_warning(
+        label: str,
+        result: GlobalScheduleResult,
+        attempts: list[dict[str, Any]],
+        adopted_attempt: Optional[int] = None,
+        retry_rejected_reason: Optional[str] = None,
+    ) -> Optional[str]:
+        if len(attempts) < 2 or not result.feasible:
+            return None
+        if result.converged or result.termination_reason != "max_iter":
+            return None
+        if adopted_attempt is None:
+            adopted_attempt = len(attempts)
+        adopted = attempts[adopted_attempt - 1]
+        if retry_rejected_reason is not None:
+            rejection_detail = retry_rejected_reason
+            if retry_rejected_reason == "constraint_violation":
+                rejection_detail = (
+                    f"{retry_rejected_reason} "
+                    f"(max_constraint_violation_ms="
+                    f"{attempts[-1]['max_constraint_violation_ms']})"
+                )
+            return (
+                f"global_qp {label} did not converge in adopted attempt "
+                f"{adopted_attempt}/{len(attempts)} "
+                f"(max_iter={adopted['max_iter']}, iterations={result.iterations}, "
+                f"final_primal_residual={result.final_primal_residual}, "
+                f"final_dual_residual={result.final_dual_residual}); "
+                f"retry attempt rejected ({rejection_detail}); "
+                "keeping constraint-feasible schedule"
+            )
+        return (
+            f"global_qp {label} did not converge after {len(attempts)} solve attempts "
+            f"(adopted attempt {adopted_attempt}/{len(attempts)}, "
+            f"max_iter={adopted['max_iter']}, "
+            f"iterations={result.iterations}, "
+            f"final_primal_residual={result.final_primal_residual}, "
+            f"final_dual_residual={result.final_dual_residual}); "
+            "keeping constraint-feasible schedule"
+        )
+
+    @staticmethod
+    def _schedule_result_stats(
+        result: GlobalScheduleResult,
+        attempts: Optional[list[dict[str, Any]]] = None,
+        adopted_attempt: Optional[int] = None,
+        retry_rejected_reason: Optional[str] = None,
+    ) -> dict[str, Any]:
+        stats: dict[str, Any] = {
             "feasible": result.feasible,
             "iterations": result.iterations,
             "solve_ms": result.solve_ms,
@@ -1236,7 +1519,94 @@ class DubbingPipeline:
             "minimum_required_timeline_end_ms": result.minimum_required_timeline_end_ms,
             "timeline_end_ms": result.timeline_end_ms,
             "infeasible_reason": result.infeasible_reason,
+            "converged": result.converged,
+            "termination_reason": result.termination_reason,
+            "final_primal_residual": result.final_primal_residual,
+            "final_dual_residual": result.final_dual_residual,
         }
+        if attempts is not None:
+            if adopted_attempt is None:
+                adopted_attempt = len(attempts) if attempts else None
+            stats["solve_attempts"] = len(attempts)
+            stats["adopted_attempt"] = adopted_attempt
+            stats["retry_rejected_reason"] = retry_rejected_reason
+            stats["max_iter"] = (
+                attempts[adopted_attempt - 1]["max_iter"]
+                if attempts and adopted_attempt is not None
+                else None
+            )
+            stats["attempts"] = attempts
+        return stats
+
+    def _is_continuation_boundary(self, groups: list[_PhraseGroup], i: int) -> bool:
+        if i < 0 or i >= len(groups) - 1:
+            return False
+        grp, following = groups[i], groups[i + 1]
+        last_seg = grp.segments[-1]
+        first_next = following.segments[0]
+        if not last_seg.source_text or _source_sentence_ends(last_seg):
+            return False
+        if not self._same_voice_identity(last_seg, first_next):
+            return False
+        source_pause = max(0, following.start_ms - grp.end_ms)
+        return source_pause < 1200
+
+    def _continuation_schedule_metadata(
+        self,
+        groups: list[_PhraseGroup],
+        gaps: list[int],
+        soft_rates: Optional[list[Optional[float]]] = None,
+    ) -> tuple[list[Optional[float]], list[float], list[Optional[int]], int]:
+        count = len(groups)
+        start_weights: list[Optional[float]] = [None] * count
+        w_gap_after: list[float] = [0.0] * count
+        max_natural_gaps: list[Optional[int]] = [None] * count
+        continuation_count = 0
+        w_cont_gap = float(self.config.global_qp_w_continuation_gap)
+        w_cont_start = float(self.config.global_qp_continuation_start_weight)
+        gap_pad = int(self.config.global_qp_continuation_gap_pad_ms)
+        closure_budget_ms = max(0, int(self.config.max_lookahead_push_ms))
+        for index in range(count - 1):
+            if not self._is_continuation_boundary(groups, index):
+                continue
+            grp = groups[index]
+            following = groups[index + 1]
+            following_base = int(
+                following.initial_trimmed_duration_ms
+                or following.trimmed_duration_ms
+            )
+            following_span = max(1, int(following.end_ms) - int(following.start_ms))
+            soft_cap = (
+                soft_rates[index + 1]
+                if soft_rates is not None and soft_rates[index + 1] is not None
+                else self.config.global_qp_soft_max_rate
+            )
+            if soft_cap is None:
+                soft_cap = self.config.max_speed
+            needs_speed_relief = following_base > float(soft_cap) * following_span
+            if not needs_speed_relief:
+                # Moderate mid-sentence dead air can be reclaimed by pulling the
+                # continuation earlier by a bounded amount. Large source gaps
+                # stay anchored rather than introducing multi-second start skew.
+                prev_base = int(
+                    grp.initial_trimmed_duration_ms or grp.trimmed_duration_ms
+                )
+                estimated_gap = max(
+                    0, int(following.start_ms) - (int(grp.start_ms) + prev_base)
+                )
+                source_pause = max(0, following.start_ms - grp.end_ms)
+                natural_gap = max(gaps[index], source_pause + gap_pad)
+                estimated_excess = max(0, estimated_gap - natural_gap)
+                if not (0 < estimated_excess <= closure_budget_ms):
+                    continue
+            continuation_count += 1
+            if w_cont_gap <= 0.0:
+                continue
+            start_weights[index + 1] = w_cont_start
+            source_pause = max(0, following.start_ms - grp.end_ms)
+            w_gap_after[index] = w_cont_gap
+            max_natural_gaps[index] = max(gaps[index], source_pause + gap_pad)
+        return start_weights, w_gap_after, max_natural_gaps, continuation_count
 
     def _solve_global_pass_a(
         self,
@@ -1246,7 +1616,10 @@ class DubbingPipeline:
         *,
         hard_rates: list[float],
         soft_rates: list[Optional[float]],
-    ) -> GlobalScheduleResult:
+        start_weights: Optional[list[Optional[float]]] = None,
+        w_gap_after: Optional[list[float]] = None,
+        max_natural_gaps: Optional[list[Optional[int]]] = None,
+    ) -> tuple[GlobalScheduleResult, list[dict[str, Any]], int, Optional[str]]:
         inputs = [
             ScheduleGroupInput(
                 group_id=grp.group_id,
@@ -1257,6 +1630,11 @@ class DubbingPipeline:
                 min_rate=self.config.global_qp_min_rate,
                 max_rate=hard_rates[index],
                 soft_max_rate=soft_rates[index],
+                start_weight=start_weights[index] if start_weights is not None else None,
+                max_natural_gap_after_ms=(
+                    max_natural_gaps[index] if max_natural_gaps is not None else None
+                ),
+                w_gap_after=w_gap_after[index] if w_gap_after is not None else 0.0,
             )
             for index, grp in enumerate(groups)
         ]
@@ -1270,7 +1648,7 @@ class DubbingPipeline:
             timeline_end_ms=timeline_end,
             enforce_timeline_end=True,
         )
-        return solve_global_schedule(inputs, params)
+        return self._solve_global_schedule_bounded(inputs, params)
 
     def _run_global_qp(
         self,
@@ -1297,6 +1675,7 @@ class DubbingPipeline:
                 "smooth_pause_decay_ms": (
                     self.config.global_qp_smooth_pause_decay_ms
                 ),
+                "continuation_boundaries_count": 0,
                 "perceptual_bounds_stats": {
                     "enabled": self.config.global_qp_soft_max_rate is not None,
                     "base_speed": effective_base_speed,
@@ -1358,16 +1737,39 @@ class DubbingPipeline:
         hard_rates = perceptual_bounds.hard_rates
         soft_rates = perceptual_bounds.soft_rates
         perceptual_stats = dict(perceptual_bounds.stats)
+        (
+            start_weights,
+            w_gap_after,
+            max_natural_gaps,
+            continuation_boundaries_count,
+        ) = self._continuation_schedule_metadata(groups, gaps, soft_rates)
 
-        pass_a = self._solve_global_pass_a(
+        (
+            pass_a,
+            pass_a_attempts,
+            pass_a_adopted_attempt,
+            pass_a_retry_rejected_reason,
+        ) = self._solve_global_pass_a(
             groups,
             gaps,
             timeline_end,
             hard_rates=hard_rates,
             soft_rates=soft_rates,
+            start_weights=start_weights,
+            w_gap_after=w_gap_after,
+            max_natural_gaps=max_natural_gaps,
         )
         if not pass_a.feasible:
             raise ValueError(f"global_qp Pass A infeasible: {pass_a.infeasible_reason}")
+        pass_a_warning = self._unconverged_schedule_warning(
+            "Pass A",
+            pass_a,
+            pass_a_attempts,
+            pass_a_adopted_attempt,
+            pass_a_retry_rejected_reason,
+        )
+        if pass_a_warning:
+            warnings.append(pass_a_warning)
 
         for grp in groups:
             grp.native_speed_factor = 1.0
@@ -1596,11 +1998,16 @@ class DubbingPipeline:
                         min_rate=1.0,
                         max_rate=candidate_rate,
                         soft_max_rate=soft_max_rate_i,
+                        start_weight=start_weights[index],
+                        max_natural_gap_after_ms=max_natural_gaps[index],
+                        w_gap_after=w_gap_after[index],
                     )
                 )
             return inputs
 
-        def solve_pass_b(inputs: list[ScheduleGroupInput]) -> GlobalScheduleResult:
+        def solve_pass_b(
+            inputs: list[ScheduleGroupInput],
+        ) -> tuple[GlobalScheduleResult, list[dict[str, Any]], int, Optional[str]]:
             minimum_required = sum(
                 _minimum_fitted_duration_ms(
                     item.base_duration_ms,
@@ -1620,18 +2027,37 @@ class DubbingPipeline:
                 timeline_end_ms=timeline_end - tail_rounding_margin,
                 enforce_timeline_end=True,
             )
-            return solve_global_schedule(inputs, params_b)
+            return self._solve_global_schedule_bounded(inputs, params_b)
 
         pass_b_inputs = build_pass_b_inputs(False)
-        pass_b = solve_pass_b(pass_b_inputs)
+        (
+            pass_b,
+            pass_b_attempts,
+            pass_b_adopted_attempt,
+            pass_b_retry_rejected_reason,
+        ) = solve_pass_b(pass_b_inputs)
         pinned_native_slow_feasible = pass_b.feasible
         emergency_compression_used = False
         if not pass_b.feasible:
             pass_b_inputs = build_pass_b_inputs(True)
-            pass_b = solve_pass_b(pass_b_inputs)
+            (
+                pass_b,
+                pass_b_attempts,
+                pass_b_adopted_attempt,
+                pass_b_retry_rejected_reason,
+            ) = solve_pass_b(pass_b_inputs)
             emergency_compression_used = True
             if not pass_b.feasible:
                 raise ValueError(f"global_qp Pass B infeasible: {pass_b.infeasible_reason}")
+        pass_b_warning = self._unconverged_schedule_warning(
+            "Pass B",
+            pass_b,
+            pass_b_attempts,
+            pass_b_adopted_attempt,
+            pass_b_retry_rejected_reason,
+        )
+        if pass_b_warning:
+            warnings.append(pass_b_warning)
 
         tail_required = [0] * (count + 1)
         for index in range(count - 1, -1, -1):
@@ -1686,13 +2112,19 @@ class DubbingPipeline:
                 borrowed_push_ms=0,
                 effective_push_ms=0,
             )
-            skip_atempo_for_native = (
-                grp.native_speed_factor > 1.0
-                and 1.0 <= plan_speed <= 1.02
-                and actual_start + trimmed <= physical_hard_end
+            skip_tiny_atempo = (
+                actual_start + trimmed <= physical_hard_end
                 and minimum_ms <= trimmed <= tail_budget
+                and (
+                    (grp.native_speed_factor > 1.0 and 1.0 <= plan_speed <= 1.02)
+                    or (
+                        grp.native_speed_factor <= 1.0
+                        and 1.0 <= plan_speed <= 1.03
+                        and actual_start + trimmed <= grp.end_ms
+                    )
+                )
             )
-            if skip_atempo_for_native:
+            if skip_tiny_atempo:
                 grp.fitted_path = grp.trimmed_path
                 grp.fitted_duration_ms = trimmed
                 grp.atempo_factor = 1.0
@@ -1838,7 +2270,12 @@ class DubbingPipeline:
                 "max_absolute_provider_speed": max_absolute_provider_speed,
             }
         )
-        pass_b_stats = self._schedule_result_stats(pass_b)
+        pass_b_stats = self._schedule_result_stats(
+            pass_b,
+            pass_b_attempts,
+            pass_b_adopted_attempt,
+            pass_b_retry_rejected_reason,
+        )
         pass_b_stats.update(
             {
                 "timeline_end_ms": timeline_end,
@@ -1896,11 +2333,17 @@ class DubbingPipeline:
         logical_requests = count + pilot_candidates + native_candidates
         global_stats: dict[str, Any] = {
             "enabled": True,
-            "pass_a": self._schedule_result_stats(pass_a),
+            "pass_a": self._schedule_result_stats(
+                pass_a,
+                pass_a_attempts,
+                pass_a_adopted_attempt,
+                pass_a_retry_rejected_reason,
+            ),
             "soft_max_rate": soft_max_rate,
             "hard_max_rate": self.config.max_speed,
             "w_soft_speed_l1": self.config.global_qp_w_soft_speed_l1,
             "smooth_pause_decay_ms": self.config.global_qp_smooth_pause_decay_ms,
+            "continuation_boundaries_count": continuation_boundaries_count,
             "perceptual_bounds_stats": perceptual_stats,
             "perceptual_hard_cap_relaxed": bool(
                 perceptual_stats.get("perceptual_hard_cap_relaxed", False)
@@ -2714,4 +3157,32 @@ class DubbingPipeline:
                 segment_payload["coverage_fill_rate"] = round(
                     group_payload.coverage_fill_rate, 4
                 )
+        has_provenance = any(
+            isinstance(getattr(seg, "provenance", None), dict) and seg.provenance
+            for seg in segments
+        )
+        if has_provenance:
+            for segment_payload, seg in zip(payload["segments"], segments):
+                provenance = getattr(seg, "provenance", None)
+                if isinstance(provenance, dict) and provenance:
+                    segment_payload["provenance"] = dict(provenance)
+            for group_payload, grp in zip(payload["groups"], groups):
+                utterance_ids: list[Any] = []
+                display_cue_ids: list[Any] = []
+                for member in grp.segments:
+                    provenance = getattr(member, "provenance", None)
+                    if not isinstance(provenance, dict):
+                        continue
+                    utterance_id = provenance.get("utterance_id")
+                    if utterance_id is not None and utterance_id not in utterance_ids:
+                        utterance_ids.append(utterance_id)
+                    cue_ids = provenance.get("display_cue_ids")
+                    if isinstance(cue_ids, list):
+                        for cue_id in cue_ids:
+                            if cue_id not in display_cue_ids:
+                                display_cue_ids.append(cue_id)
+                if utterance_ids:
+                    group_payload["utterance_ids"] = utterance_ids
+                if display_cue_ids:
+                    group_payload["display_cue_ids"] = display_cue_ids
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

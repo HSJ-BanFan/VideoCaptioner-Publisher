@@ -18,8 +18,20 @@ def test_select_pilot_indices_is_deterministic_and_stratified():
         [i for i in range(len(windows)) if windows[i] >= 800 and units[i] >= 4.0],
         key=lambda i: (windows[i], i),
     )
-    assert first == [eligible_sorted[0], eligible_sorted[2], eligible_sorted[4], eligible_sorted[6]]
+    assert first == [eligible_sorted[0], eligible_sorted[4], eligible_sorted[5], eligible_sorted[6]]
     assert all(windows[i] >= 800 and units[i] >= 4.0 for i in first)
+    assert len(set(first)) == len(first)
+
+
+def test_select_pilot_indices_is_stable_under_small_window_perturbation():
+    windows = [900 + 120 * index for index in range(40)]
+    units = [8.0] * len(windows)
+    baseline = select_pilot_indices(windows, units, sample_size=8)
+    perturbed_windows = list(windows)
+    perturbed_windows[5] += 37
+    perturbed_windows[17] -= 53
+    perturbed = select_pilot_indices(perturbed_windows, units, sample_size=8)
+    assert len(set(baseline) & set(perturbed)) >= 6
 
 
 def test_select_pilot_indices_falls_back_to_positive_windows_when_too_few_eligible():

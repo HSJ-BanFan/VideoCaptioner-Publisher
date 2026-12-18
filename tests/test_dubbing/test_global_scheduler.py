@@ -1,6 +1,7 @@
 import json
 import math
 import wave
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -106,6 +107,10 @@ def test_isolated_short_group_stays_bounded_and_improves_on_naive_schedule():
     assert group.target_duration_ms == 800
     assert group.target_rate == 1.0
     assert result.iterations == 1
+    assert result.converged is True
+    assert result.termination_reason == "converged"
+    assert result.final_primal_residual is not None
+    assert result.final_primal_residual < 5e-4
     assert result.objective_value == 0.0
     naive = [
         ScheduledGroup(
@@ -217,6 +222,10 @@ def test_infeasible_timeline_fails_without_silent_truncation():
     result = solve_global_schedule(inputs)
     assert result.feasible is False
     assert result.iterations == 0
+    assert result.converged is False
+    assert result.termination_reason == "infeasible_timeline"
+    assert result.final_primal_residual is None
+    assert result.final_dual_residual is None
     assert result.minimum_required_timeline_end_ms == _minimum_ms(2000, 1.20) == 1667
     assert result.timeline_end_ms == 1000
     assert result.infeasible_reason is not None
@@ -1500,3 +1509,886 @@ def test_global_qp_elastic_pass_b_soft_limits_and_overrun_review_items(
         for group in groups
     )
     assert qp["native_slow_plus_atempo_count"] == 0
+
+
+def _make_cap_hitting_chain() -> tuple[list[ScheduleGroupInput], GlobalScheduleParams]:
+    """Tight 80-group chain with several continuation couplings; hits max_iter=800."""
+    rng = np.random.default_rng(1)
+    count = 80
+    windows = rng.integers(1200, 4000, count)
+    starts = np.concatenate(([0], np.cumsum(windows[:-1])))
+    ends = starts + windows
+    timeline_end = int(ends[-1])
+    factors = rng.uniform(0.85, 1.15, count)
+    durations = np.maximum(200, np.round(windows * factors).astype(int))
+    minimum_sum = int(np.ceil(durations / 1.35).sum())
+    target_minimum_sum = int(timeline_end * 0.98)
+    if minimum_sum > 0 and target_minimum_sum > count * 200:
+        durations = np.maximum(
+            200,
+            np.floor(durations * (target_minimum_sum / minimum_sum)).astype(int),
+        )
+    while int(np.ceil(durations / 1.35).sum()) > timeline_end:
+        durations[int(np.argmax(durations))] -= 5
+    every = 4
+    inputs = [
+        ScheduleGroupInput(
+            group_id=index + 1,
+            source_start_ms=int(starts[index]),
+            source_end_ms=int(ends[index]),
+            base_duration_ms=int(durations[index]),
+            max_rate=1.35,
+            soft_max_rate=1.20,
+            start_weight=0.35 if index >= 1 and (index - 1) % every == 0 else None,
+            max_natural_gap_after_ms=260
+            if index % every == 0 and index + 1 < count
+            else None,
+            w_gap_after=3.5 if index % every == 0 and index + 1 < count else 0.0,
+        )
+        for index in range(count)
+    ]
+    params = GlobalScheduleParams(
+        min_rate=1.0,
+        max_rate=1.35,
+        soft_max_rate=1.20,
+        w_soft_speed=250.0,
+        w_soft_speed_l1=12.0,
+        smooth_pause_decay_ms=1000.0,
+        timeline_end_ms=timeline_end,
+    )
+    return inputs, params
+
+
+def _fake_schedule_result(
+    *,
+    feasible: bool = True,
+    iterations: int = 10,
+    converged: bool = True,
+    termination_reason: str | None = "converged",
+    objective_value: float = 1.0,
+    max_constraint_violation_ms: float = 0.0,
+    final_primal_residual: float | None = 1e-5,
+    final_dual_residual: float | None = 0.0,
+) -> GlobalScheduleResult:
+    return GlobalScheduleResult(
+        groups=[
+            ScheduledGroup(
+                group_id=1,
+                start_ms=0,
+                target_duration_ms=800,
+                end_ms=800,
+                target_rate=1.0,
+                overrun_ms=0,
+            )
+        ],
+        feasible=feasible,
+        iterations=iterations,
+        objective_value=objective_value,
+        max_constraint_violation_ms=max_constraint_violation_ms,
+        solve_ms=1.0,
+        infeasible_reason=None if feasible else "infeasible",
+        minimum_required_timeline_end_ms=800,
+        timeline_end_ms=1000,
+        converged=converged,
+        termination_reason=termination_reason,
+        final_primal_residual=final_primal_residual,
+        final_dual_residual=final_dual_residual,
+    )
+
+
+def test_bounded_solve_retry_skips_retry_when_first_round_converges(monkeypatch):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        iterations=17, converged=True, termination_reason="converged"
+    )
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return first
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800]
+    assert result is first
+    assert adopted_attempt == 1
+    assert retry_rejected_reason is None
+    assert len(attempts) == 1
+    assert attempts[0]["attempt"] == 1
+    assert attempts[0]["max_iter"] == 800
+    assert attempts[0]["iterations"] == 17
+    assert attempts[0]["converged"] is True
+    assert attempts[0]["termination_reason"] == "converged"
+    assert attempts[0]["final_primal_residual"] == pytest.approx(1e-5)
+    assert attempts[0]["final_dual_residual"] == pytest.approx(0.0)
+    stats = DubbingPipeline._schedule_result_stats(
+        result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert stats["adopted_attempt"] == 1
+    assert stats["retry_rejected_reason"] is None
+    assert stats["max_iter"] == 800
+    assert stats["iterations"] == 17
+
+
+def test_bounded_solve_retry_retries_once_and_adopts_converged_result(monkeypatch):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        iterations=800,
+        converged=False,
+        termination_reason="max_iter",
+        objective_value=20.5,
+        final_primal_residual=1e-4,
+        final_dual_residual=1e-2,
+    )
+    second = _fake_schedule_result(
+        iterations=1221,
+        converged=True,
+        termination_reason="converged",
+        objective_value=20.4,
+        final_primal_residual=5e-5,
+        final_dual_residual=4e-3,
+    )
+    responses = [first, second]
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800, 3200]
+    assert result is second
+    assert adopted_attempt == 2
+    assert retry_rejected_reason is None
+    assert len(attempts) == 2
+    assert [item["max_iter"] for item in attempts] == [800, 3200]
+    assert [item["iterations"] for item in attempts] == [800, 1221]
+    assert [item["termination_reason"] for item in attempts] == [
+        "max_iter",
+        "converged",
+    ]
+    assert attempts[0]["final_dual_residual"] == pytest.approx(1e-2)
+    assert attempts[1]["final_primal_residual"] == pytest.approx(5e-5)
+    stats = DubbingPipeline._schedule_result_stats(
+        result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert stats["iterations"] == 1221
+    assert stats["converged"] is True
+    assert stats["termination_reason"] == "converged"
+    assert stats["objective_value"] == pytest.approx(20.4)
+    assert stats["solve_attempts"] == 2
+    assert stats["adopted_attempt"] == 2
+    assert stats["retry_rejected_reason"] is None
+    assert stats["max_iter"] == 3200
+    assert stats["attempts"] == attempts
+    assert (
+        DubbingPipeline._unconverged_schedule_warning(
+            "Pass A", result, attempts, adopted_attempt, retry_rejected_reason
+        )
+        is None
+    )
+
+
+def test_bounded_solve_both_attempts_exhausted_keeps_feasible_and_warns(monkeypatch):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        iterations=800,
+        converged=False,
+        termination_reason="max_iter",
+        objective_value=20.5,
+        final_primal_residual=1e-4,
+        final_dual_residual=1e-2,
+    )
+    second = _fake_schedule_result(
+        iterations=3200,
+        converged=False,
+        termination_reason="max_iter",
+        objective_value=20.45,
+        final_primal_residual=8e-5,
+        final_dual_residual=6e-3,
+    )
+    responses = [first, second]
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800, 3200]
+    assert result is second
+    assert adopted_attempt == 2
+    assert retry_rejected_reason is None
+    assert result.feasible is True
+    assert result.max_constraint_violation_ms == 0.0
+    warning = DubbingPipeline._unconverged_schedule_warning(
+        "Pass A", result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert warning is not None
+    assert "Pass A" in warning
+    assert "did not converge" in warning
+    assert "adopted attempt 2/2" in warning
+    assert "max_iter=3200" in warning
+    assert "keeping constraint-feasible schedule" in warning
+    stats = DubbingPipeline._schedule_result_stats(
+        result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert stats["solve_attempts"] == 2
+    assert stats["adopted_attempt"] == 2
+    assert stats["retry_rejected_reason"] is None
+    assert stats["max_iter"] == 3200
+    assert stats["converged"] is False
+    assert stats["termination_reason"] == "max_iter"
+    assert [item["max_iter"] for item in stats["attempts"]] == [800, 3200]
+    assert all(
+        set(item)
+        >= {
+            "attempt",
+            "max_iter",
+            "iterations",
+            "converged",
+            "termination_reason",
+            "final_primal_residual",
+            "final_dual_residual",
+        }
+        for item in stats["attempts"]
+    )
+
+
+def test_bounded_solve_does_not_retry_infeasible(monkeypatch):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        feasible=False,
+        iterations=0,
+        converged=False,
+        termination_reason="infeasible_timeline",
+        max_constraint_violation_ms=667.0,
+        final_primal_residual=None,
+        final_dual_residual=None,
+    )
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return first
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800]
+    assert result is first
+    assert adopted_attempt == 1
+    assert retry_rejected_reason is None
+    assert len(attempts) == 1
+    assert attempts[0]["feasible"] is False
+    assert attempts[0]["termination_reason"] == "infeasible_timeline"
+
+
+def test_bounded_solve_does_not_retry_unknown_termination_reason(monkeypatch):
+    calls: list[int] = []
+    legacy_like = _fake_schedule_result(
+        iterations=5, converged=False, termination_reason=None
+    )
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return legacy_like
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800]
+    assert result is legacy_like
+    assert adopted_attempt == 1
+    assert retry_rejected_reason is None
+    assert len(attempts) == 1
+    assert attempts[0]["termination_reason"] is None
+    assert attempts[0]["converged"] is False
+
+
+def test_bounded_solve_rejects_retry_candidate_that_violates_constraints(monkeypatch):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        iterations=800,
+        converged=False,
+        termination_reason="max_iter",
+        objective_value=20.5,
+        final_primal_residual=1e-4,
+        final_dual_residual=1e-2,
+    )
+    unsafe_retry = _fake_schedule_result(
+        feasible=True,
+        iterations=1221,
+        converged=True,
+        termination_reason="converged",
+        objective_value=20.4,
+        max_constraint_violation_ms=3.0,
+    )
+    responses = [first, unsafe_retry]
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800, 3200]
+    assert result is first
+    assert adopted_attempt == 1
+    assert retry_rejected_reason == "constraint_violation"
+    assert len(attempts) == 2
+    assert attempts[1]["max_constraint_violation_ms"] == pytest.approx(3.0)
+    stats = DubbingPipeline._schedule_result_stats(
+        result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert stats["max_iter"] == 800
+    assert stats["iterations"] == 800
+    assert stats["adopted_attempt"] == 1
+    assert stats["solve_attempts"] == 2
+    assert len(stats["attempts"]) == 2
+    assert stats["retry_rejected_reason"] == "constraint_violation"
+    warning = DubbingPipeline._unconverged_schedule_warning(
+        "Pass A", result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert warning is not None
+    assert "did not converge" in warning
+    assert "adopted attempt 1/2" in warning
+    assert "max_iter=800" in warning
+    assert "iterations=800" in warning
+    assert "retry attempt rejected" in warning
+    assert "constraint_violation" in warning
+    assert "max_constraint_violation_ms=3.0" in warning
+    assert "max_iter=3200" not in warning
+
+
+def test_bounded_solve_rejects_infeasible_retry_and_keeps_first_round_stats(
+    monkeypatch,
+):
+    calls: list[int] = []
+    first = _fake_schedule_result(
+        iterations=800,
+        converged=False,
+        termination_reason="max_iter",
+        objective_value=20.5,
+        final_primal_residual=1e-4,
+        final_dual_residual=1e-2,
+    )
+    infeasible_retry = _fake_schedule_result(
+        feasible=False,
+        iterations=0,
+        converged=False,
+        termination_reason="infeasible_timeline",
+        max_constraint_violation_ms=12.0,
+        final_primal_residual=None,
+        final_dual_residual=None,
+    )
+    responses = [first, infeasible_retry]
+
+    def fake_solve(inputs, params):
+        calls.append(params.max_iter)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    result, attempts, adopted_attempt, retry_rejected_reason = (
+        DubbingPipeline._solve_global_schedule_bounded(
+            [ScheduleGroupInput(1, 0, 1000, 800, 0)], GlobalScheduleParams()
+        )
+    )
+    assert calls == [800, 3200]
+    assert result is first
+    assert adopted_attempt == 1
+    assert retry_rejected_reason == "infeasible"
+    stats = DubbingPipeline._schedule_result_stats(
+        result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert stats["max_iter"] == 800
+    assert stats["iterations"] == 800
+    assert stats["adopted_attempt"] == 1
+    assert stats["solve_attempts"] == 2
+    assert len(stats["attempts"]) == 2
+    assert stats["retry_rejected_reason"] == "infeasible"
+    assert stats["attempts"][1]["feasible"] is False
+    warning = DubbingPipeline._unconverged_schedule_warning(
+        "Pass A", result, attempts, adopted_attempt, retry_rejected_reason
+    )
+    assert warning is not None
+    assert "did not converge" in warning
+    assert "adopted attempt 1/2" in warning
+    assert "max_iter=800" in warning
+    assert "retry attempt rejected (infeasible)" in warning
+    assert "max_iter=3200" not in warning
+
+
+def test_max_iter_exhaustion_is_reported_separately_from_constraint_feasibility():
+    inputs, params = _make_cap_hitting_chain()
+    default = solve_global_schedule(inputs, params)
+    assert default.feasible is True
+    assert default.max_constraint_violation_ms == 0.0
+    _assert_feasible_schedule(inputs, default, timeline_end=params.timeline_end_ms)
+    assert default.iterations == params.max_iter == 800
+    assert default.converged is False
+    assert default.termination_reason == "max_iter"
+    assert default.final_primal_residual is not None
+    assert default.final_dual_residual is not None
+    assert (
+        default.final_primal_residual >= params.tol
+        or default.final_dual_residual >= 10.0 * params.tol
+    )
+
+    higher = solve_global_schedule(inputs, replace(params, max_iter=4000))
+    assert higher.feasible is True
+    assert higher.max_constraint_violation_ms == 0.0
+    _assert_feasible_schedule(inputs, higher, timeline_end=params.timeline_end_ms)
+    assert higher.converged is True
+    assert higher.termination_reason == "converged"
+    assert higher.iterations < 4000
+    assert higher.final_primal_residual is not None
+    assert higher.final_primal_residual < params.tol
+    assert higher.final_dual_residual is not None
+    assert higher.final_dual_residual < 10.0 * params.tol
+    assert higher.objective_value < default.objective_value
+
+
+def test_continuation_gap_coupling_closes_mid_sentence_dead_air_and_avoids_rush():
+    """Continuation boundary penalty + relaxed start anchor closes dead air and avoids G79->G80 rush."""
+    baseline_inputs = [
+        ScheduleGroupInput(79, 0, 10240, 7892, 25, max_rate=1.35, soft_max_rate=1.20),
+        ScheduleGroupInput(80, 10240, 12560, 3642, 0, max_rate=1.35, soft_max_rate=1.20),
+    ]
+    coupled_inputs = [
+        ScheduleGroupInput(
+            79,
+            0,
+            10240,
+            7892,
+            25,
+            max_rate=1.35,
+            soft_max_rate=1.20,
+            max_natural_gap_after_ms=260,
+            w_gap_after=3.5,
+        ),
+        ScheduleGroupInput(
+            80,
+            10240,
+            12560,
+            3642,
+            0,
+            max_rate=1.35,
+            soft_max_rate=1.20,
+            start_weight=0.35,
+        ),
+    ]
+    params = GlobalScheduleParams(
+        min_rate=1.0,
+        max_rate=1.35,
+        soft_max_rate=1.20,
+        timeline_end_ms=12560,
+    )
+    baseline = solve_global_schedule(baseline_inputs, params)
+    coupled = solve_global_schedule(coupled_inputs, params)
+    _assert_feasible_schedule(baseline_inputs, baseline, timeline_end=12560)
+    _assert_feasible_schedule(coupled_inputs, coupled, timeline_end=12560)
+
+    baseline_gap = baseline.groups[1].start_ms - baseline.groups[0].end_ms
+    coupled_gap = coupled.groups[1].start_ms - coupled.groups[0].end_ms
+    assert baseline_gap > 1500
+    assert coupled_gap < 550
+    assert coupled.groups[1].target_rate < 1.02
+    assert baseline.groups[1].target_rate > 1.15
+    assert coupled.groups[1].overrun_ms == 0
+
+
+def test_continuation_schedule_input_validation_rejects_invalid_weights():
+    with pytest.raises(ValueError, match="start_weight"):
+        solve_global_schedule([ScheduleGroupInput(1, 0, 1000, 800, start_weight=-0.1)])
+    with pytest.raises(ValueError, match="w_gap_after"):
+        solve_global_schedule([ScheduleGroupInput(1, 0, 1000, 800, w_gap_after=-1.0)])
+    with pytest.raises(ValueError, match="max_natural_gap_after_ms"):
+        solve_global_schedule(
+            [ScheduleGroupInput(1, 0, 1000, 800, max_natural_gap_after_ms=-10, w_gap_after=2.0)]
+        )
+
+
+def test_global_qp_pipeline_closes_mid_sentence_dead_air_and_skips_slack_tiny_atempo(
+    tmp_path, monkeypatch
+):
+    """End-to-end global_qp closes mid-sentence dead air and avoids atempo on slack groups."""
+
+    class _MappedSynthesizer:
+        supports_request_speed = False
+
+        def __init__(self, durations: dict[str, int]):
+            self.durations = durations
+            self.config = SimpleNamespace(speed=1.0)
+
+        def synthesize(self, request):
+            duration_ms = self.durations[request.text]
+            _write_tone_wav(request.output_path, duration_ms)
+            return SynthesisResult(
+                output_path=str(request.output_path),
+                voice=request.voice or "mock",
+                format="wav",
+                provider_metadata={},
+            )
+
+    synth = _MappedSynthesizer(
+        {
+            "而且我们可以讨论前半句，": 3200,
+            "以及后半句清晰的区别。": 2200,
+            "下一句正常语速说完。": 1800,
+        }
+    )
+    _install_mock_synthesizer(monkeypatch, synth)
+    subtitle = tmp_path / "cont.json"
+    subtitle.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "start_time": 0,
+                    "end_time": 6000,
+                    "original_subtitle": "And we can discuss the first clause,",
+                    "translated_subtitle": "而且我们可以讨论前半句，",
+                },
+                "2": {
+                    "start_time": 6400,
+                    "end_time": 8200,
+                    "original_subtitle": "and the clear distinction after it.",
+                    "translated_subtitle": "以及后半句清晰的区别。",
+                },
+                "3": {
+                    "start_time": 8200,
+                    "end_time": 10300,
+                    "original_subtitle": "Next sentence arrives at normal pace.",
+                    "translated_subtitle": "下一句正常语速说完。",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    config = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="mock",
+        speed=1.0,
+        trim_silence=False,
+        fit_mode="tempo",
+        max_speed=1.35,
+        scheduler="global_qp",
+        global_qp_soft_max_rate=1.20,
+    )
+    out = tmp_path / "dub.wav"
+    DubbingPipeline(config).run(str(subtitle), str(out), work_dir=str(tmp_path / "parts"))
+    report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    qp = report["global_qp_stats"]
+    groups = report["groups"]
+    assert len(groups) == 3
+    assert qp["continuation_boundaries_count"] == 1
+    for key in ("pass_a", "pass_b"):
+        stats = qp[key]
+        assert stats["feasible"] is True
+        assert isinstance(stats["converged"], bool)
+        assert stats["termination_reason"] in {
+            "converged",
+            "max_iter",
+            "infeasible_timeline",
+            "empty",
+        }
+        assert "final_primal_residual" in stats
+        assert "final_dual_residual" in stats
+    assert qp["pass_a"]["converged"] is True
+    mid_gap = groups[1]["actual_start_ms"] - groups[0]["actual_end_ms"]
+    assert mid_gap < 1000
+    assert groups[0]["atempo_factor"] == 1.0
+    assert groups[1]["effective_speed_factor"] <= 1.02
+    assert all(a["actual_end_ms"] <= b["actual_start_ms"] for a, b in zip(groups, groups[1:]))
+
+
+def test_global_qp_pipeline_retry_adopts_converged_pass_a_result(tmp_path, monkeypatch):
+    synth = DeterministicSpeechSynthesizer(supports_request_speed=False, ms_per_char=100.0)
+    _install_mock_synthesizer(monkeypatch, synth)
+    subtitle = tmp_path / "retry_ok.srt"
+    _write_srt(
+        subtitle,
+        [(0, 2500, "第一句测试字幕。"), (2800, 5300, "第二句测试字幕。")],
+    )
+    config = _base_config(
+        scheduler="global_qp", pilot_speed_calibration=False, speed=1.0
+    )
+    real_solve = pipeline_module.solve_global_schedule
+    calls: list[int] = []
+
+    def fake_solve(inputs, params=None):
+        assert params is not None
+        calls.append(params.max_iter)
+        result = real_solve(inputs, params)
+        if len(calls) == 1:
+            return replace(
+                result,
+                iterations=params.max_iter,
+                converged=False,
+                termination_reason="max_iter",
+                final_primal_residual=1e-4,
+                final_dual_residual=1e-2,
+            )
+        return result
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    output = tmp_path / "retry_ok.wav"
+    DubbingPipeline(config).run(
+        str(subtitle), str(output), work_dir=str(tmp_path / "parts")
+    )
+    report = json.loads(output.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    qp = report["global_qp_stats"]
+    assert calls == [800, 3200, 800]
+    pass_a = qp["pass_a"]
+    assert pass_a["solve_attempts"] == 2
+    assert pass_a["adopted_attempt"] == 2
+    assert pass_a["retry_rejected_reason"] is None
+    assert pass_a["max_iter"] == 3200
+    assert [item["max_iter"] for item in pass_a["attempts"]] == [800, 3200]
+    assert pass_a["attempts"][0]["termination_reason"] == "max_iter"
+    assert pass_a["attempts"][1]["termination_reason"] == "converged"
+    assert pass_a["converged"] is True
+    assert pass_a["termination_reason"] == "converged"
+    assert pass_a["iterations"] == pass_a["attempts"][1]["iterations"]
+    assert pass_a["objective_value"] == pass_a["attempts"][1]["objective_value"]
+    assert qp["pass_b"]["solve_attempts"] == 1
+    assert qp["pass_b"]["adopted_attempt"] == 1
+    assert qp["pass_b"]["retry_rejected_reason"] is None
+    assert qp["pass_b"]["converged"] is True
+    assert not any("did not converge" in warning for warning in report["warnings"])
+
+
+def test_global_qp_pipeline_warns_when_both_attempts_exhausted(tmp_path, monkeypatch):
+    synth = DeterministicSpeechSynthesizer(supports_request_speed=False, ms_per_char=100.0)
+    _install_mock_synthesizer(monkeypatch, synth)
+    subtitle = tmp_path / "retry_exhausted.srt"
+    _write_srt(
+        subtitle,
+        [(0, 2500, "第一句测试字幕。"), (2800, 5300, "第二句测试字幕。")],
+    )
+    config = _base_config(
+        scheduler="global_qp", pilot_speed_calibration=False, speed=1.0
+    )
+    real_solve = pipeline_module.solve_global_schedule
+    calls: list[int] = []
+
+    def fake_solve(inputs, params=None):
+        assert params is not None
+        calls.append(params.max_iter)
+        result = real_solve(inputs, params)
+        if result.feasible:
+            return replace(
+                result,
+                iterations=params.max_iter,
+                converged=False,
+                termination_reason="max_iter",
+                final_primal_residual=1e-4,
+                final_dual_residual=1e-2,
+            )
+        return result
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    output = tmp_path / "retry_exhausted.wav"
+    DubbingPipeline(config).run(
+        str(subtitle), str(output), work_dir=str(tmp_path / "parts")
+    )
+    report = json.loads(output.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    qp = report["global_qp_stats"]
+    assert calls == [800, 3200, 800, 3200]
+    for key, label in (("pass_a", "Pass A"), ("pass_b", "Pass B")):
+        stats = qp[key]
+        assert stats["solve_attempts"] == 2
+        assert stats["adopted_attempt"] == 2
+        assert stats["retry_rejected_reason"] is None
+        assert stats["max_iter"] == 3200
+        assert [item["max_iter"] for item in stats["attempts"]] == [800, 3200]
+        assert [item["iterations"] for item in stats["attempts"]] == [800, 3200]
+        assert all(
+            item["termination_reason"] == "max_iter"
+            for item in stats["attempts"]
+        )
+        assert stats["converged"] is False
+        assert stats["termination_reason"] == "max_iter"
+        assert stats["iterations"] == stats["attempts"][1]["iterations"]
+        assert stats["objective_value"] == stats["attempts"][1]["objective_value"]
+        assert any(
+            label in warning
+            and "did not converge" in warning
+            and "adopted attempt 2/2" in warning
+            and "max_iter=3200" in warning
+            for warning in report["warnings"]
+        )
+    groups = report["groups"]
+    assert all(
+        current["actual_end_ms"] <= following["actual_start_ms"]
+        for current, following in zip(groups, groups[1:])
+    )
+
+
+def test_global_qp_pipeline_retry_rejected_keeps_first_round_stats(
+    tmp_path, monkeypatch
+):
+    synth = DeterministicSpeechSynthesizer(supports_request_speed=False, ms_per_char=100.0)
+    _install_mock_synthesizer(monkeypatch, synth)
+    subtitle = tmp_path / "retry_rejected.srt"
+    _write_srt(
+        subtitle,
+        [(0, 2500, "第一句测试字幕。"), (2800, 5300, "第二句测试字幕。")],
+    )
+    config = _base_config(
+        scheduler="global_qp", pilot_speed_calibration=False, speed=1.0
+    )
+    real_solve = pipeline_module.solve_global_schedule
+    calls: list[int] = []
+
+    def fake_solve(inputs, params=None):
+        assert params is not None
+        calls.append(params.max_iter)
+        result = real_solve(inputs, params)
+        if len(calls) == 1:
+            return replace(
+                result,
+                iterations=params.max_iter,
+                converged=False,
+                termination_reason="max_iter",
+                final_primal_residual=1e-4,
+                final_dual_residual=1e-2,
+            )
+        if len(calls) == 2:
+            return replace(
+                result,
+                feasible=True,
+                max_constraint_violation_ms=3.0,
+                converged=True,
+                termination_reason="converged",
+                final_primal_residual=5e-5,
+                final_dual_residual=4e-3,
+            )
+        return result
+
+    monkeypatch.setattr(pipeline_module, "solve_global_schedule", fake_solve)
+    output = tmp_path / "retry_rejected.wav"
+    DubbingPipeline(config).run(
+        str(subtitle), str(output), work_dir=str(tmp_path / "parts")
+    )
+    report = json.loads(output.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    qp = report["global_qp_stats"]
+    assert calls == [800, 3200, 800]
+    pass_a = qp["pass_a"]
+    assert pass_a["solve_attempts"] == 2
+    assert pass_a["adopted_attempt"] == 1
+    assert pass_a["max_iter"] == 800
+    assert pass_a["iterations"] == 800
+    assert pass_a["converged"] is False
+    assert pass_a["termination_reason"] == "max_iter"
+    assert pass_a["retry_rejected_reason"] == "constraint_violation"
+    assert len(pass_a["attempts"]) == 2
+    assert pass_a["attempts"][1]["max_iter"] == 3200
+    assert pass_a["attempts"][1]["max_constraint_violation_ms"] == pytest.approx(3.0)
+    warnings_a = [warning for warning in report["warnings"] if "Pass A" in warning]
+    assert warnings_a
+    assert any(
+        "adopted attempt 1/2" in warning
+        and "max_iter=800" in warning
+        and "retry attempt rejected" in warning
+        and "constraint_violation" in warning
+        and "max_iter=3200" not in warning
+        for warning in warnings_a
+    )
+    assert qp["pass_b"]["solve_attempts"] == 1
+    assert qp["pass_b"]["converged"] is True
+
+
+def test_global_qp_pipeline_keeps_slack_continuation_anchored(tmp_path, monkeypatch):
+    """A continuation that already fits its source span keeps source alignment."""
+
+    class _MappedSynthesizer:
+        supports_request_speed = False
+
+        def __init__(self, durations: dict[str, int]):
+            self.durations = durations
+            self.config = SimpleNamespace(speed=1.0)
+
+        def synthesize(self, request):
+            duration_ms = self.durations[request.text]
+            _write_tone_wav(request.output_path, duration_ms)
+            return SynthesisResult(
+                output_path=str(request.output_path),
+                voice=request.voice or "mock",
+                format="wav",
+                provider_metadata={},
+            )
+
+    synth = _MappedSynthesizer(
+        {
+            "而且我们可以讨论前半句，": 3200,
+            "以及后半句清晰的区别。": 1500,
+        }
+    )
+    _install_mock_synthesizer(monkeypatch, synth)
+    subtitle = tmp_path / "slack_cont.json"
+    subtitle.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "start_time": 0,
+                    "end_time": 6000,
+                    "original_subtitle": "And we can discuss the first clause,",
+                    "translated_subtitle": "而且我们可以讨论前半句，",
+                },
+                "2": {
+                    "start_time": 6400,
+                    "end_time": 8200,
+                    "original_subtitle": "and the clear distinction after it.",
+                    "translated_subtitle": "以及后半句清晰的区别。",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    config = DubbingConfig(
+        provider="gemini",
+        api_key="test",
+        base_url="",
+        model="mock",
+        speed=1.0,
+        trim_silence=False,
+        fit_mode="tempo",
+        max_speed=1.35,
+        scheduler="global_qp",
+        global_qp_soft_max_rate=1.20,
+    )
+    out = tmp_path / "dub.wav"
+    DubbingPipeline(config).run(str(subtitle), str(out), work_dir=str(tmp_path / "parts"))
+    report = json.loads(out.with_suffix(".dubbing.json").read_text(encoding="utf-8"))
+    qp = report["global_qp_stats"]
+    groups = report["groups"]
+    assert len(groups) == 2
+    assert qp["continuation_boundaries_count"] == 0
+    assert groups[1]["actual_start_ms"] >= 6000
+    assert groups[1]["effective_speed_factor"] == pytest.approx(1.0)
+

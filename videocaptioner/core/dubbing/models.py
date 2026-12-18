@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 DubbingProvider = Literal["siliconflow", "gemini", "edge"]
 FitMode = Literal["none", "tempo"]
@@ -82,6 +82,7 @@ class DubbingSegment:
     rewritten_text: Optional[str] = None
     speed_factor: float = 1.0
     warning: Optional[str] = None
+    provenance: Optional[dict[str, Any]] = None
 
     @property
     def target_duration_ms(self) -> int:
@@ -144,6 +145,9 @@ class DubbingConfig:
     global_qp_hard_max_cps: Optional[float] = 8.0
     global_qp_smooth_pause_decay_ms: float = 1000.0
     global_qp_native_deadzone: float = 0.12
+    global_qp_w_continuation_gap: float = 3.5
+    global_qp_continuation_start_weight: float = 0.35
+    global_qp_continuation_gap_pad_ms: int = 260
     pilot_speed_calibration: bool = False
     pilot_sample_size: int = 20
     pilot_target_occupancy: float = 0.88
