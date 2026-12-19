@@ -237,16 +237,22 @@ def _set_nested(d: dict, dotted_key: str, value: Any) -> None:
     d[keys[-1]] = value
 
 
+_MISSING = object()
+
+
 def _get_nested(d: dict, dotted_key: str, default: Any = None) -> Any:
     """Get a value from a nested dict using dotted key notation."""
     keys = dotted_key.split(".")
     for key in keys:
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or key not in d:
             return default
-        d = d.get(key, default)  # type: ignore[assignment]
-        if d is default:
-            return default
+        d = d[key]
     return d
+
+
+def has_key(config: dict, key: str) -> bool:
+    """Return whether a dotted key exists, even when its value is None."""
+    return _get_nested(config, key, _MISSING) is not _MISSING
 
 
 def load_config_file(path: Optional[Path] = None) -> dict:
@@ -365,6 +371,13 @@ def _parse_value(raw: str, key: str) -> Any:
             return float(raw)
         except ValueError:
             raise ValueError(f"Expected number for '{key}', got '{raw}'")
+    if default_val is None and has_key(DEFAULTS, key):
+        # Nullable defaults carry no type; accept TOML scalar literals
+        # (numbers/booleans) and fall back to plain strings.
+        try:
+            return tomllib.loads(f"value = {raw}")["value"]
+        except tomllib.TOMLDecodeError:
+            return raw
     return raw
 
 

@@ -16,6 +16,7 @@ from videocaptioner.cli.config import (
     ensure_config_dir,
     format_config,
     get,
+    has_key,
     load_config_file,
     save_config_value,
 )
@@ -56,11 +57,11 @@ def _path() -> int:
 
 def _set(key: str, value: str) -> int:
     # Validate key exists and is a leaf value (not a section)
-    default_val = get(DEFAULTS, key)
-    if default_val is None:
+    if not has_key(DEFAULTS, key):
         output.error(f"Unknown config key: {key}")
         output.hint("Run 'videocaptioner config show' to see available keys.")
         return EXIT.GENERAL_ERROR
+    default_val = get(DEFAULTS, key)
     if isinstance(default_val, dict):
         output.error(f"'{key}' is a config section, not a single value. Use a full key like '{key}.<subkey>'")
         return EXIT.GENERAL_ERROR
@@ -76,11 +77,11 @@ def _set(key: str, value: str) -> int:
 
 
 def _get(key: str, config: dict) -> int:
-    value = get(config, key)
-    if value is None:
+    if not has_key(config, key):
         output.error(f"Key not found: {key}")
         output.hint("Run 'videocaptioner config show' to see available keys.")
         return EXIT.GENERAL_ERROR
+    value = get(config, key)
     if isinstance(value, dict):
         print(format_config(value))
     elif isinstance(value, str) and ("key" in key or "token" in key) and value:
