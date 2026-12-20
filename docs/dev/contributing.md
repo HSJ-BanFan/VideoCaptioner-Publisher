@@ -9,10 +9,20 @@
 3. 安装开发依赖
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/VideoCaptioner.git
-cd VideoCaptioner
-pip install -r requirements.txt
+git clone https://github.com/YOUR_USERNAME/VideoCaptioner-Publisher.git
+cd VideoCaptioner-Publisher
+uv sync --frozen --python 3.12
 ```
+
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。`uv sync` 默认安装 `pyproject.toml` 中的开发依赖，并使用 `uv.lock` 固定版本。
+
+在仓库根目录运行完整离线测试：
+
+```bash
+uv run pytest -m "not integration and not slow" tests -q
+```
+
+测试命令、集成测试要求和 skip 原因见 [测试指南](../../tests/README.md)。
 
 ## 代码规范
 
@@ -21,7 +31,7 @@ pip install -r requirements.txt
 
 ```bash
 # 类型检查
-uv run pyright
+uv run pyright videocaptioner/cli/ videocaptioner/core/publish/
 
 # 代码格式化
 uv run ruff check --select I --fix .

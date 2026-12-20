@@ -12,7 +12,10 @@
 
 ### 安装依赖
 
+以下命令在仓库的 `docs/` 目录运行。
+
 ```bash
+cd docs
 npm install
 ```
 
@@ -124,7 +127,7 @@ head:
 
 ## 🔍 SEO 优化
 
-本文档系统已经过全面 SEO 优化，详情请查看 [SEO_OPTIMIZATION.md](../SEO_OPTIMIZATION.md)。
+SEO 配置见 [VitePress 配置文件](.vitepress/config.mts)。
 
 ### 已实施的 SEO 功能
 
@@ -260,4 +263,4 @@ VitePress 默认提供本地搜索，已在 `config.mts` 中配置。
 
 更多 VitePress 使用方法请参考 [官方文档](https://vitepress.dev/)。
 
-更多 SEO 优化细节请查看 [SEO_OPTIMIZATION.md](../SEO_OPTIMIZATION.md)。
+SEO 配置见 [VitePress 配置文件](.vitepress/config.mts)。

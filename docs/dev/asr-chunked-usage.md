@@ -226,17 +226,16 @@ result2 = chunked_asr.run()  # 从缓存读取
 
 ## 测试
 
-运行测试验证 ChunkedASR 功能：
+在仓库根目录运行离线测试验证 ChunkedASR 功能：
 
 ```bash
-# 测试 BcutASR 和 JianYingASR（已自动使用 ChunkedASR）
-uv run pytest tests/test_asr/test_bcut_asr.py -v
-uv run pytest tests/test_asr/test_jianying_asr.py -v
-
 # 测试分块相关功能
+uv run pytest tests/test_asr/test_chunked_asr.py -v
 uv run pytest tests/test_asr/test_chunking.py -v
 uv run pytest tests/test_asr/test_chunk_merger.py -v
 ```
+
+BcutASR 和 JianYingASR 的服务测试要求见 [ASR 测试指南](../../tests/test_asr/README.md)，它们标记为 `integration` 和 `slow`。
 
 ## 常见问题
 
@@ -259,6 +258,6 @@ A: 可以，但通常不推荐。本地 ASR（如 FasterWhisper）通常足够�
 
 ## 相关文档
 
-- [ChunkMerger 使用指南](./CHUNK_MERGER_USAGE.md)
-- [ASR 模块开发指南](./README.md)
-- [测试指南](../../tests/test_asr/TEST_GUIDE.md)
+- [ChunkMerger 使用指南](./asr-chunk-merger.md)
+- [ASR 模块开发指南](./architecture.md)
+- [ASR 测试指南](../../tests/test_asr/README.md)

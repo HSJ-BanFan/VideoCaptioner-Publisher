@@ -16,7 +16,7 @@ head:
 - **Windows**: Windows 10/11 (64位)
 - **macOS**: macOS 10.15 或更高版本
 - **Linux**: Ubuntu 20.04+ / Debian 11+ / Fedora 35+
-- **Python**: Python 3.10 或更高版本（源码运行时需要）
+- **Python**: Python 3.10–3.12（源码运行时需要，以下使用 3.12）
 - **内存**: 建议 4GB 以上（使用本地 Whisper 需要 8GB+）
 
 ## 安装方式
@@ -33,51 +33,25 @@ head:
 
 3. 首次运行会自动检测环境，无需额外配置
 
-### macOS / Linux 用户
+### 从源码安装（Windows / macOS / Linux）
 
-#### 使用自动安装脚本（推荐）
-
-```bash
-# 1. 克隆项目
-git clone https://github.com/WEIFENG2333/VideoCaptioner.git
-cd VideoCaptioner
-
-# 2. 运行安装脚本
-chmod +x run.sh
-./run.sh
-```
-
-脚本会自动：
-
-- 检测 Python 环境
-- 创建虚拟环境并安装依赖
-- 检测系统工具（ffmpeg、aria2）
-- 启动应用程序
-
-::: tip 提示
-macOS 用户需要先安装 [Homebrew](https://brew.sh/)
-:::
-
-#### 手动安装
-
-<details>
-<summary>点击展开手动安装步骤</summary>
+先按照 [uv 安装指南](https://docs.astral.sh/uv/getting-started/installation/) 安装 uv。依赖由仓库的 `pyproject.toml` 声明，`uv.lock` 固定版本。
 
 **1. 安装系统依赖**
 
 ::: code-group
 
 ```bash [macOS]
-brew install ffmpeg aria2 python@3.11
+brew install ffmpeg aria2
 ```
 
 ```bash [Ubuntu/Debian]
 sudo apt update
-sudo apt install ffmpeg aria2 python3.11 python3.11-venv python3-pip
+sudo apt install ffmpeg aria2
 ```
 
 ```bash [Fedora]
-sudo dnf install ffmpeg aria2 python3.11
+sudo dnf install ffmpeg aria2
 ```
 
 :::
@@ -85,51 +59,18 @@ sudo dnf install ffmpeg aria2 python3.11
 **2. 克隆项目并安装 Python 依赖**
 
 ```bash
-git clone https://github.com/WEIFENG2333/VideoCaptioner.git
-cd VideoCaptioner
-
-# 创建虚拟环境
-python3.11 -m venv venv
-
-# 激活虚拟环境
-source venv/bin/activate  # macOS/Linux
-# 或
-.\venv\Scripts\activate   # Windows
-
-# 安装依赖
-pip install -r requirements.txt
+git clone https://github.com/HSJ-BanFan/VideoCaptioner-Publisher.git
+cd VideoCaptioner-Publisher
+uv sync --frozen --python 3.12
 ```
 
 **3. 运行程序**
 
 ```bash
-python main.py
+uv run videocaptioner
 ```
 
-</details>
-
-### Docker 部署（实验性）
-
-::: warning 注意
-Docker 版本目前还比较基础，欢迎提交 PR 改进。
-:::
-
-```bash
-# 1. 构建镜像
-docker build -t video-captioner .
-
-# 2. 运行容器
-docker run -d \
-  -p 8501:8501 \
-  -v $(pwd)/temp:/app/temp \
-  -e OPENAI_BASE_URL="Your API address" \
-  -e OPENAI_API_KEY="Your API key" \
-  --name video-captioner \
-  video-captioner
-
-# 3. 访问应用
-# 打开浏览器访问 http://localhost:8501
-```
+可先运行 `uv run videocaptioner --help` 检查 CLI 入口。安装命令会创建 `.venv`，无需手动激活虚拟环境。
 
 ## 基础配置
 
