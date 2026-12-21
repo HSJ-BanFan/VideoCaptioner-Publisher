@@ -681,8 +681,8 @@ def _make_utterance(
 
 
 class TestL3BProjection:
-    def test_1z1e_and_1z2e_passthrough_without_calling_projector(self):
-        # 1Z+2E (clean 2-line English, 1-line Chinese): verified in Stage 1 as 178px (16.5%)
+    def test_1z1e_and_1z2e_passthrough_without_calling_projector(self, monkeypatch):
+        # Exercise the 1Z+2E policy independently of the host's installed fonts.
         en_1z2e = [
             (w, i * 250, (i + 1) * 250)
             for i, w in enumerate(
@@ -696,6 +696,7 @@ class TestL3BProjection:
         )
         cfg = UtteranceDisplayConfig(enabled=True)
         counter = AssPixelLineCounter()
+        monkeypatch.setattr(counter, "count_bilingual_lines", lambda _zh, _en: (1, 2))
         zh_l, en_l = counter.count_bilingual_lines(utt.translated_text, utt.text)
         assert zh_l == 1 and en_l == 2
         assert counter.needs_projection(zh_l, en_l, cfg) is False
@@ -708,7 +709,7 @@ class TestL3BProjection:
             return None
 
         result = project_utterances_to_display_cues(
-            ASRData([utt]), config=cfg, projector=fail_if_called
+            ASRData([utt]), config=cfg, projector=fail_if_called, line_counter=counter
         )
         assert called is False
         assert result.schema_version == 2
