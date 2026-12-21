@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -156,12 +158,33 @@ def test_followup_parser_and_offline_default(tmp_path: Path, capsys):
     assert not (tmp_path / "publish_receipt.json").exists()
 
 
-def test_cli_init_validate_dry_run_status_end_to_end(tmp_path: Path, capsys):
+def test_cli_init_validate_dry_run_status_end_to_end(tmp_path: Path):
+    # Qt tests can import PyQt5 during collection; check the CLI in its own interpreter.
+    code = r'''
+import json
+import sys
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+from videocaptioner.cli import exit_codes as EXIT
+from videocaptioner.cli.main import main
+
+tmp_path = Path(sys.argv[1])
+config_file = tmp_path / "config.toml"
+config_file.write_text("", encoding="utf-8")
+
+def run(args):
+    with redirect_stdout(StringIO()) as output:
+        rc = main([*args, "--config", str(config_file)])
+    return rc, json.loads(output.getvalue())
+
+def check():
     video = tmp_path / "dubbed_sample.mp4"
     video.write_bytes(b"synthetic-mp4-bytes")
     ws = tmp_path / "release"
 
-    rc_init = main(
+    rc_init, init_out = run(
         [
             "publish",
             "init",
@@ -179,40 +202,45 @@ def test_cli_init_validate_dry_run_status_end_to_end(tmp_path: Path, capsys):
         ]
     )
     assert rc_init == EXIT.SUCCESS
-    init_out = json.loads(capsys.readouterr().out)
     assert init_out["ok"] is True
     assert init_out["written"] is True
 
-    rc_val = main(["publish", "validate", str(ws)])
+    rc_val, val_out = run(["publish", "validate", str(ws)])
     assert rc_val == EXIT.SUCCESS
-    val_out = json.loads(capsys.readouterr().out)
     assert val_out["ok"] is True
     assert val_out["status"] == "valid"
 
-    rc_dry = main(["publish", "upload", str(ws)])
+    rc_dry, dry_out = run(["publish", "upload", str(ws)])
     assert rc_dry == EXIT.SUCCESS
-    dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["ok"] is True
     assert dry_out["status"] == "dry_run"
     assert dry_out["is_only_self"] == 1
     assert "--is-only-self" in dry_out["command_preview"]
 
-    rc_pub_dry = main(["publish", "upload", str(ws), "--confirm-public"])
+    rc_pub_dry, pub_dry_out = run(["publish", "upload", str(ws), "--confirm-public"])
     assert rc_pub_dry == EXIT.SUCCESS
-    pub_dry_out = json.loads(capsys.readouterr().out)
     assert pub_dry_out["ok"] is True
     assert pub_dry_out["status"] == "dry_run"
     assert pub_dry_out["is_only_self"] == 0
 
-    rc_status = main(["publish", "status", str(ws)])
+    rc_status, status_out = run(["publish", "status", str(ws)])
     assert rc_status == EXIT.SUCCESS
-    status_out = json.loads(capsys.readouterr().out)
     assert status_out["ok"] is True
     assert status_out["status"] == "none"
 
     # Publish CLI must stay GUI-free and ASR-free.
     assert "PyQt5" not in sys.modules
     assert "videocaptioner.ui.main" not in sys.modules
+
+check()
+'''
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "VIDEOCAPTIONER_APPDATA_PATH": str(tmp_path / "appdata")},
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_cli_exit_codes_for_missing_files_cookie_and_binary(tmp_path: Path, capsys):

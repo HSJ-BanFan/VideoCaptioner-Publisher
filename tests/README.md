@@ -1,6 +1,23 @@
 # 测试套件
 
-VideoCaptioner 翻译模块的集成测试。
+VideoCaptioner 的 CLI、字幕、ASR、配音和发布测试。以下命令在仓库根目录运行。
+
+## 离线测试
+
+依赖由 `pyproject.toml` 和 `uv.lock` 管理，开发依赖默认包含 pytest、ruff 和 pyright。
+
+```bash
+uv sync --frozen --python 3.12
+uv run pytest -m "not integration and not slow" tests -q -rs
+```
+
+该命令收集整个 `tests/` 目录，包括 Qt 测试和 `tests/test_integration/` 中未标记为 `integration` 的离线测试。`integration` 和 `slow` 标记排除需要外部服务或耗时的测试。部分 TTS 服务测试会因缺少服务配置或 API Key 跳过，`-rs` 显示具体原因。
+
+文档本地链接和命令目标可单独检查：
+
+```bash
+uv run pytest tests/test_cli/test_setup_docs.py -q
+```
 
 ## 📁 测试文件
 
@@ -14,14 +31,14 @@ tests/test_translate/
 
 ## 🚀 运行测试
 
-### 快速测试（免费 API）
+### 翻译服务测试（需要网络）
 
 ```bash
-# Google + Bing 翻译器（无需配置）
+# Google + Bing 翻译器（无需 API Key，需要外部服务）
 uv run pytest tests/test_translate/test_google_translator.py tests/test_translate/test_bing_translator.py -v
 ```
 
-### 完整测试（需要 API 密钥）
+### 翻译模块测试（包含需要 API 密钥的服务测试）
 
 ```bash
 # 1. 配置环境变量
@@ -65,7 +82,7 @@ GitHub Actions 中通过 **Settings → Secrets** 配置：
 - `OPENAI_API_KEY`
 - `DEEPLX_ENDPOINT`（可选）
 
-详见 [docs/CI_SETUP.md](../docs/CI_SETUP.md)
+仓库当前 CI 命令见 [GitHub Actions 工作流](../.github/workflows/ci.yml)。本地完整离线测试使用本页顶部的命令。
 
 ## 📊 测试结果示例
 
@@ -98,7 +115,7 @@ export OPENAI_API_KEY=...
 **解决**:
 
 ```bash
-uv sync --all-extras
+uv sync --frozen --python 3.12
 ```
 
 ### 翻译测试失败
@@ -116,7 +133,7 @@ uv sync --all-extras
 ```python
 # tests/test_translate/test_my_translator.py
 import pytest
-from app.core.translate.my_translator import MyTranslator
+from videocaptioner.core.translate.my_translator import MyTranslator
 
 @pytest.mark.integration
 class TestMyTranslator:
@@ -138,5 +155,6 @@ class TestMyTranslator:
 
 ## 🔗 相关文档
 
-- [CI/CD 配置](../docs/CI_SETUP.md)
-- [测试指南](../docs/TESTING.md)
+- [CI 工作流](../.github/workflows/ci.yml)
+- [贡献指南](../docs/dev/contributing.md)
+- [ASR 测试指南](test_asr/README.md)
