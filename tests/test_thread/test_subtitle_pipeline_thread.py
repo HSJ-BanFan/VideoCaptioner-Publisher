@@ -1,9 +1,5 @@
 """Tests for SubtitlePipelineThread (simplified for basic validation)."""
 
-import pytest
-
-
-@pytest.mark.integration
 class TestSubtitlePipelineThread:
     """Test suite for SubtitlePipelineThread (simplified)."""
 

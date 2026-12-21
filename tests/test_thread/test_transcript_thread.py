@@ -10,7 +10,6 @@ from videocaptioner.core.entities import TranscribeConfig, TranscribeModelEnum, 
 from videocaptioner.ui.thread.transcript_thread import TranscriptThread
 
 
-@pytest.mark.integration
 class TestTranscriptThread:
     """Test suite for TranscriptThread."""
 
@@ -23,6 +22,7 @@ class TestTranscriptThread:
             need_word_time_stamp=True,
         )
 
+    @pytest.mark.integration
     @pytest.mark.skipif(
         not Path("resource/bin/faster-whisper-xxl").exists()
         and not Path("resource/bin/faster-whisper-xxl.exe").exists(),
@@ -50,6 +50,7 @@ class TestTranscriptThread:
         assert results["finished"], "Thread did not finish"
         assert Path(output_path).exists(), f"Output file not created: {output_path}"
 
+    @pytest.mark.integration
     @pytest.mark.skipif(
         not Path("resource/bin/faster-whisper-xxl").exists()
         and not Path("resource/bin/faster-whisper-xxl.exe").exists(),

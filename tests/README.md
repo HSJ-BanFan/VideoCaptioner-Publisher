@@ -8,10 +8,12 @@ VideoCaptioner 的 CLI、字幕、ASR、配音和发布测试。以下命令在�
 
 ```bash
 uv sync --frozen --python 3.12
-uv run pytest -m "not integration and not slow" tests -q -rs
+uv run python scripts/test_offline.py
 ```
 
-该命令收集整个 `tests/` 目录，包括 Qt 测试和 `tests/test_integration/` 中未标记为 `integration` 的离线测试。`integration` 和 `slow` 标记排除需要外部服务或耗时的测试。部分 TTS 服务测试会因缺少服务配置或 API Key 跳过，`-rs` 显示具体原因。
+该入口自动收集整个 tests/ 目录，包括 Qt、模拟 LLM 和 L1–L4 联合离线测试。它在收集前清理继承的服务配置并阻断网络 socket、DNS 查询和 UDP 发送，Qt 使用 offscreen 平台。integration 和 slow 只排除已分类的真实服务或本地模型测试，失败直接返回非零退出码。CI 和发布前质量检查调用同一入口。
+
+目录范围、依赖和排除原因见[离线门禁分类](OFFLINE.md)。Windows asyncio 所需的 socketpair 内部回环连接允许使用，其他回环服务连接仍被阻断。
 
 文档本地链接和命令目标可单独检查：
 

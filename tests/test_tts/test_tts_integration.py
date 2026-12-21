@@ -78,6 +78,7 @@ def openai_config():
     )
 
 
+@pytest.mark.integration
 @skip_siliconflow
 class TestSiliconFlowIntegration:
     """SiliconFlow TTS 真实 API 集成测试"""
@@ -135,6 +136,7 @@ class TestSiliconFlowIntegration:
             assert callback_calls[-1][0] == 100, "最后进度应为100%"
 
 
+@pytest.mark.integration
 @skip_openai
 class TestOpenAITTSIntegration:
     """OpenAI TTS 真实 API 集成测试"""
