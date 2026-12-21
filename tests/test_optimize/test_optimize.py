@@ -14,7 +14,6 @@ from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.optimize.optimize import SubtitleOptimizer
 
 
-@pytest.mark.integration
 class TestSubtitleOptimizer:
     """Test suite for SubtitleOptimizer with agent loop."""
 

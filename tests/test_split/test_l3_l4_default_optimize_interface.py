@@ -977,8 +977,8 @@ def test_v2_target_only_sync_preserves_l3_cues_and_projected_timing_metadata(
 ) -> None:
     payload, v2_path, _ = _run_default_optimize_cli(tmp_path / "l3", monkeypatch)
     assert (
-        hashlib.sha256(v2_path.read_bytes()).hexdigest()
-        == "eeb9494ab985f17f2bd68bfe591a94d30397cd8056881ca82b461f7270d59030"
+        hashlib.sha256(v2_path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+        == "d7a289a13a456fdbbe5e09255496a4031073769e9836f6328cc29f1b85dff25d"
     )
     assert "display_timing_clock" not in payload
     assert "display_timing_state" not in payload

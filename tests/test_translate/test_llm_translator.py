@@ -17,7 +17,6 @@ from videocaptioner.core.translate.llm_translator import LLMTranslator
 from videocaptioner.core.utils import cache
 
 
-@pytest.mark.integration
 class TestLLMTranslator:
     """Test suite for LLMTranslator with OpenAI-compatible APIs."""
 
@@ -116,6 +115,7 @@ class TestLLMTranslator:
         for seg1, seg2 in zip(result1.segments, result2.segments):
             assert seg1.translated_text == seg2.translated_text
 
+    @pytest.mark.integration
     @pytest.mark.parametrize(
         "target_language",
         [TargetLanguage.SIMPLIFIED_CHINESE],

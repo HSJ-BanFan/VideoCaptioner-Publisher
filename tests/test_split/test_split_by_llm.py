@@ -7,12 +7,9 @@ Requires environment variables:
 """
 
 
-import pytest
-
 from videocaptioner.core.split.split_by_llm import count_words, split_by_llm
 
 
-@pytest.mark.integration
 class TestSplitByLLM:
     """Test suite for LLM-based text splitting."""
 

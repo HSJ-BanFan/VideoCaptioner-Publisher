@@ -1,12 +1,9 @@
 """Tests for VideoInfoThread."""
 
-import pytest
-
 from tests.test_thread.conftest import run_thread_with_timeout
 from videocaptioner.ui.thread.video_info_thread import VideoInfoThread
 
 
-@pytest.mark.integration
 class TestVideoInfoThread:
     """Test suite for VideoInfoThread."""
 

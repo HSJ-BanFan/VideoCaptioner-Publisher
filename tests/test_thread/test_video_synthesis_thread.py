@@ -10,7 +10,6 @@ from videocaptioner.core.entities import SynthesisConfig, SynthesisTask
 from videocaptioner.ui.thread.video_synthesis_thread import VideoSynthesisThread
 
 
-@pytest.mark.integration
 class TestVideoSynthesisThread:
     """Test suite for VideoSynthesisThread."""
 
