@@ -144,7 +144,8 @@ cd VideoCaptioner-Publisher
 uv sync && uv run videocaptioner     # 运行 GUI
 uv run videocaptioner --help          # 运行 CLI
 uv run pyright                        # 类型检查
-uv run pytest tests/test_cli/ -q      # 运行测试
+uv run pytest tests/test_cli/ -q      # 快速测试（仅 CLI 子集）
+uv run python scripts/test_offline.py # 完整离线测试门禁
 ```
 
 ## 许可证
