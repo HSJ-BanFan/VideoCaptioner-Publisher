@@ -22,7 +22,7 @@ settings, logs, cache, models, or custom subtitle styles.
 `.github/workflows/build-desktop.yml` builds on:
 
 - `windows-latest`
-- `macos-13`
+- `macos-15-intel`
 
 Each job runs a real packaged-app smoke test:
 
