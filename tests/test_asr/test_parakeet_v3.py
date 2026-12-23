@@ -265,7 +265,7 @@ def test_relative_cuda_directory_is_absolute_for_windows_loader(monkeypatch, tmp
         assert Path(path).is_absolute(), "Windows CUDA DLL filename must be absolute"
         return SimpleNamespace(cudaDeviceSynchronize=lambda: 0)
 
-    monkeypatch.setattr(module.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(module.sys, "platform", "win32")
     monkeypatch.setattr(module.os, "add_dll_directory", add_directory, raising=False)
     monkeypatch.setattr(module.ctypes, "WinDLL", load_library, raising=False)
     instance = module.ParakeetV3ASR("input.wav", config)

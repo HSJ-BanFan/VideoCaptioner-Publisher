@@ -32,10 +32,10 @@ jobs:
         run: uv sync --frozen
 
       - name: Lint
-        run: uv run ruff check videocaptioner/
+        run: uv run ruff check .
 
-      - name: Type check CLI and publish
-        run: uv run pyright videocaptioner/cli/ videocaptioner/core/publish/
+      - name: Type check
+        run: uv run pyright
 
       - name: Complete offline tests
         run: uv run python scripts/test_offline.py
