@@ -7,7 +7,6 @@ import importlib
 import importlib.util
 import json
 import os
-import platform
 import sys
 import time
 import uuid
@@ -83,7 +82,7 @@ class ParakeetV3ASR:
             path.write_text(json.dumps(self.report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _cuda_libraries(self) -> None:
-        if self.config.device != "cuda" or platform.system() != "Windows":
+        if self.config.device != "cuda" or sys.platform != "win32":
             return
         directory = Path(self.config.cuda_lib_dir) if self.config.cuda_lib_dir else None
         if directory is None:
