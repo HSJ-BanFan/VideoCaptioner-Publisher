@@ -303,6 +303,12 @@ videocaptioner caption-source select video.mp4
 
 ---
 
+### `publish` — B站成片投稿
+
+准备和校验发布计划，预演或执行已授权上传，对账回执并回读公开状态。上传默认预演。完整流程与参数见 [B站成片投稿](bilibili-publishing.md)。
+
+---
+
 ### `style` — 查看字幕样式
 
 ```bash
