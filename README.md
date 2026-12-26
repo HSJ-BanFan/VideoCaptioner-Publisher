@@ -63,7 +63,11 @@ videocaptioner config set llm.model gpt-4o-mini
 | `synthesize` | 字幕烧录到视频（软字幕/硬字幕） |
 | `process` | 全流程处理 |
 | `download` | 下载 YouTube、B站等平台视频 |
+| `caption-source` | 记录已完成的作者来源与质量核验，选择作者字幕或 ASR |
+| `publish` | B站成片投稿：发布计划、离线校验、上传预演、已授权上传与回执对账 |
 | `config` | 配置管理（`show`、`set`、`get`、`path`、`init`） |
+| `doctor` | 检查依赖和配置，给出修复建议 |
+| `style` | 查看字幕样式预设及其配置参数 |
 
 运行 `videocaptioner <命令> --help` 查看完整参数。完整 CLI 文档见 [docs/cli.md](docs/cli.md)。
 
