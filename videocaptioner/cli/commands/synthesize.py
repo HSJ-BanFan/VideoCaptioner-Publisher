@@ -1,9 +1,10 @@
 """synthesize command -- burn subtitles into video."""
 
 import json
+import math
 from argparse import Namespace
 from pathlib import Path
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
@@ -15,6 +16,9 @@ from videocaptioner.core.subtitle.style_manager import (
     available_style_names,
     load_style,
 )
+
+if TYPE_CHECKING:
+    from videocaptioner.core.asr.asr_data import ASRData
 
 EncodePreset = Literal[
     "ultrafast",
@@ -160,6 +164,20 @@ def _is_hwaccel_failure(error: Exception) -> bool:
     )
 
 
+def _validate_subtitle_timeline(data: "ASRData") -> None:
+    for index, cue in enumerate(data.segments, 1):
+        start, end = cue.start_time, cue.end_time
+        try:
+            if not (math.isfinite(start) and math.isfinite(end)):
+                raise ValueError("timestamps must be finite")
+            if not 0 <= start < end:
+                raise ValueError("expected 0 <= start < end")
+        except (TypeError, ValueError, OverflowError) as e:
+            raise ValueError(
+                f"Invalid subtitle cue {index} (start={start!r}, end={end!r} ms): {e}"
+            ) from e
+
+
 def run(args: Namespace, config: dict) -> int:
     from videocaptioner.cli.config import _deep_merge
     from videocaptioner.cli.main import _build_cli_overrides
@@ -214,6 +232,18 @@ def run(args: Namespace, config: dict) -> int:
         output.error("Output path is the same as input video. Use -o to specify a different output.")
         return EXIT.USAGE_ERROR
 
+    try:
+        from videocaptioner.core.asr.asr_data import ASRData
+
+        asr_data = ASRData.from_subtitle_file(str(subtitle_path))
+        _validate_subtitle_timeline(asr_data)
+    except Exception as e:
+        output.error(str(e))
+        if verbose:
+            import traceback
+            traceback.print_exc()
+        return EXIT.RUNTIME_ERROR
+
     # Create output parent directory if needed
     output_parent = Path(output_path).parent
     if str(output_parent) not in (".", ""):
@@ -243,10 +273,9 @@ def run(args: Namespace, config: dict) -> int:
                 soft_path = subtitle_path
                 if subtitle_path.suffix.lower() == ".json":
                     from videocaptioner.cli.validators import resolve_layout
-                    from videocaptioner.core.asr.asr_data import ASRData
 
                     soft_path = Path(temp_dir) / "subtitle.srt"
-                    ASRData.from_subtitle_file(str(subtitle_path)).save(
+                    asr_data.save(
                         str(soft_path), layout=resolve_layout(get(config, "synthesize.layout", "target-above"))
                     )
                 add_subtitles(
@@ -267,9 +296,7 @@ def run(args: Namespace, config: dict) -> int:
             layout = resolve_layout(layout_str)
 
             if mode == "rounded":
-                from videocaptioner.core.asr.asr_data import ASRData
                 from videocaptioner.core.subtitle.rounded_renderer import render_rounded_video
-                asr_data = ASRData.from_subtitle_file(str(subtitle_path))
                 render_rounded_video(
                     video_path=str(video_path),
                     asr_data=asr_data,
@@ -281,9 +308,7 @@ def run(args: Namespace, config: dict) -> int:
                     progress_callback=progress_callback,
                 )
             else:
-                from videocaptioner.core.asr.asr_data import ASRData
                 from videocaptioner.core.subtitle.ass_renderer import render_ass_video
-                asr_data = ASRData.from_subtitle_file(str(subtitle_path))
 
                 # Register custom font if provided
                 if font_file:

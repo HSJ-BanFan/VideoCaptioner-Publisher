@@ -43,6 +43,8 @@ def _subtitle(tmp_path, format, windows):
                 for cue in data.segments
             ],
         })
+    elif format == "json":
+        content = json.dumps(data.to_json())
     else:
         content = getattr(data, f"to_{format}")()
     path.write_text(content, encoding="utf-8")
