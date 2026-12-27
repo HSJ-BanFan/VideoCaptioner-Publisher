@@ -33,7 +33,7 @@ def test_synthesize_creates_output_parent_for_hard_subtitles(tmp_path, monkeypat
     video = tmp_path / "video.mp4"
     video.write_text("fake video")
     subtitle = tmp_path / "sub.srt"
-    subtitle.write_text("fake sub")
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nValid subtitle.\n", encoding="utf-8")
     output = tmp_path / "nested" / "dir" / "out.mp4"
 
     args = _args(video, subtitle, output)
@@ -41,11 +41,8 @@ def test_synthesize_creates_output_parent_for_hard_subtitles(tmp_path, monkeypat
 
     mock_render = MagicMock()
     monkeypatch.setattr("videocaptioner.core.subtitle.ass_renderer.render_ass_video", mock_render)
-    # Also mock validate_video_input and ASRData.from_subtitle_file to avoid heavy logic
     monkeypatch.setattr("videocaptioner.cli.validators.validate_video_input", lambda x: None)
-    monkeypatch.setattr("videocaptioner.core.asr.asr_data.ASRData.from_subtitle_file", lambda x: MagicMock())
 
-    # We expect it to succeed now (after implementation)
     res = synthesize.run(args, config)
 
     assert res == EXIT.SUCCESS
@@ -57,7 +54,7 @@ def test_synthesize_no_hwaccel_passes_false_to_ass_renderer(tmp_path, monkeypatc
     video = tmp_path / "video.mp4"
     video.write_text("fake video")
     subtitle = tmp_path / "sub.srt"
-    subtitle.write_text("fake sub")
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nValid subtitle.\n", encoding="utf-8")
     output = tmp_path / "out.mp4"
 
     args = _args(video, subtitle, output, no_hwaccel=True)
@@ -66,7 +63,6 @@ def test_synthesize_no_hwaccel_passes_false_to_ass_renderer(tmp_path, monkeypatc
     mock_render = MagicMock()
     monkeypatch.setattr("videocaptioner.core.subtitle.ass_renderer.render_ass_video", mock_render)
     monkeypatch.setattr("videocaptioner.cli.validators.validate_video_input", lambda x: None)
-    monkeypatch.setattr("videocaptioner.core.asr.asr_data.ASRData.from_subtitle_file", lambda x: MagicMock())
 
     res = synthesize.run(args, config)
 
@@ -77,7 +73,7 @@ def test_synthesize_retries_ass_renderer_without_hwaccel_after_cuda_failure(tmp_
     video = tmp_path / "video.mp4"
     video.write_text("fake video")
     subtitle = tmp_path / "sub.srt"
-    subtitle.write_text("fake sub")
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nValid subtitle.\n", encoding="utf-8")
     output = tmp_path / "out.mp4"
 
     args = _args(video, subtitle, output)
@@ -89,7 +85,6 @@ def test_synthesize_retries_ass_renderer_without_hwaccel_after_cuda_failure(tmp_
 
     monkeypatch.setattr("videocaptioner.core.subtitle.ass_renderer.render_ass_video", mock_render)
     monkeypatch.setattr("videocaptioner.cli.validators.validate_video_input", lambda x: None)
-    monkeypatch.setattr("videocaptioner.core.asr.asr_data.ASRData.from_subtitle_file", lambda x: MagicMock())
 
     res = synthesize.run(args, config)
 
